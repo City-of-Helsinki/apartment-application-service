@@ -165,6 +165,25 @@ def test_project_list_include_archived_returns_archived_projects(
 
 
 @pytest.mark.django_db
+def test_project_list_archived_only_returns_only_archived_projects(
+    sales_ui_salesperson_api_client,
+):
+    active_project = ApartmentDocumentFactory(project_archived=False)
+    archived_project = ApartmentDocumentFactory(project_archived=True)
+    add_to_store([active_project, archived_project])
+
+    response = sales_ui_salesperson_api_client.get(
+        f"{reverse('apartment:project-list')}?archived_only=true",
+        format="json",
+    )
+
+    assert response.status_code == 200
+    result_uuids = {item["uuid"] for item in response.data["results"]}
+    assert str(archived_project.project_uuid) in result_uuids
+    assert str(active_project.project_uuid) not in result_uuids
+
+
+@pytest.mark.django_db
 def test_project_list_forwards_include_archived_to_projects_query(
     sales_ui_salesperson_api_client, monkeypatch
 ):
@@ -183,6 +202,28 @@ def test_project_list_forwards_include_archived_to_projects_query(
 
     assert response.status_code == 200
     assert captured_filters == {"include_archived": True}
+
+
+@pytest.mark.django_db
+def test_project_list_archived_only_has_priority_over_include_archived(
+    sales_ui_salesperson_api_client, monkeypatch
+):
+    captured_filters = {}
+
+    def _mock_get_projects(**filters):
+        captured_filters.update(filters)
+        return []
+
+    monkeypatch.setattr("apartment.api.views.get_projects", _mock_get_projects)
+
+    response = sales_ui_salesperson_api_client.get(
+        f"{reverse('apartment:project-list')}"
+        "?include_archived=true&archived_only=true",
+        format="json",
+    )
+
+    assert response.status_code == 200
+    assert captured_filters == {"archived_only": True}
 
 
 @pytest.mark.django_db
@@ -405,6 +446,65 @@ def test_project_list_is_paginated(sales_ui_salesperson_api_client, elasticsearc
         )
         assert response_page_2.status_code == 200
         assert len(response_page_2.data["results"]) >= 2
+    finally:
+        for apartment in apartments:
+            apartment.delete(refresh=True)
+
+
+@pytest.mark.django_db
+def test_project_list_archived_only_is_paginated(
+    sales_ui_salesperson_api_client, elasticsearch
+):
+    apartments = []
+    try:
+        for i in range(3):
+            apartments.append(
+                ApartmentDocumentFactory(
+                    project_housing_company=f"Archived HC {i:02d}",
+                    project_archived=True,
+                    project_apartment_count=1,
+                )
+            )
+        for i in range(2):
+            apartments.append(
+                ApartmentDocumentFactory(
+                    project_housing_company=f"Active HC {i:02d}",
+                    project_archived=False,
+                    project_apartment_count=1,
+                )
+            )
+        add_to_store(apartments)
+
+        response = sales_ui_salesperson_api_client.get(
+            reverse("apartment:project-list"),
+            data={"page": 1, "page_size": 2, "archived_only": True},
+            format="json",
+        )
+
+        assert response.status_code == 200
+        assert response.data["count"] == 3
+        assert len(response.data["results"]) == 2
+        assert response.data["next"] is not None
+        page_1_uuids = {item["uuid"] for item in response.data["results"]}
+        archived_uuids = {
+            str(apartment.project_uuid)
+            for apartment in apartments
+            if apartment.project_archived
+        }
+        assert page_1_uuids.issubset(archived_uuids)
+
+        response_page_2 = sales_ui_salesperson_api_client.get(
+            reverse("apartment:project-list"),
+            data={"page": 2, "page_size": 2, "archived_only": True},
+            format="json",
+        )
+
+        assert response_page_2.status_code == 200
+        assert response_page_2.data["count"] == 3
+        assert len(response_page_2.data["results"]) == 1
+        assert response_page_2.data["previous"] is not None
+        page_2_uuids = {item["uuid"] for item in response_page_2.data["results"]}
+        assert page_2_uuids.issubset(archived_uuids)
     finally:
         for apartment in apartments:
             apartment.delete(refresh=True)

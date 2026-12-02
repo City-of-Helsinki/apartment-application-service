@@ -64,6 +64,7 @@ class ProjectListPagination(PageNumberPagination):
 
 class ProjectListQueryParamsSerializer(serializers.Serializer):
     include_archived = serializers.BooleanField(required=False, default=False)
+    archived_only = serializers.BooleanField(required=False, default=False)
 
 
 class ApartmentAPIView(APIView):
@@ -128,7 +129,9 @@ class ProjectAPIView(APIView):
             serializer = ProjectListQueryParamsSerializer(data=request.query_params)
             serializer.is_valid(raise_exception=True)
             project_filters = {}
-            if serializer.validated_data["include_archived"]:
+            if serializer.validated_data["archived_only"]:
+                project_filters["archived_only"] = True
+            elif serializer.validated_data["include_archived"]:
                 project_filters["include_archived"] = True
             else:
                 project_filters["project_archived"] = False

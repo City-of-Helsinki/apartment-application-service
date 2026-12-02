@@ -18,3 +18,22 @@ class TestQueries:
         assert all(
             isinstance(result, ApartmentDocument) for result in results
         ), "Should return ApartmentDocument objects"
+
+
+def test_test_drupal_search_client_archived_only_filters_projects():
+    """
+    Verify archived_only filtering in the test Drupal client.
+
+    - archived_only=True returns only archived projects.
+    - active projects are excluded from the result.
+    """
+    archived = ApartmentDocumentFactory(project_archived=True)
+    active = ApartmentDocumentFactory(project_archived=False)
+    add_to_store([archived, active])
+
+    client = TestDrupalSearchClient()
+    hits = client.get("projects", params={"archived_only": True})["hits"]["hits"]
+    project_uuids = {str(hit["_source"]["project_uuid"]) for hit in hits}
+
+    assert str(archived.project_uuid) in project_uuids
+    assert str(active.project_uuid) not in project_uuids
