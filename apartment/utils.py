@@ -12,18 +12,10 @@ from connections.utils import clean_html_tags_from_text
 
 
 def get_apartment_state_from_apartment_uuid(apartment_uuid):
-    try:
-        reserved_reservation = ApartmentReservation.objects.reserved().get(
-            apartment_uuid=apartment_uuid
-        )
-    except ApartmentReservation.DoesNotExist:
-        return ApartmentState.FREE.value
-    except ApartmentReservation.MultipleObjectsReturned:
-        return ApartmentState.REVIEW.value
-
-    return ApartmentState.get_from_reserved_reservation_state(
-        reserved_reservation.state
-    ).value
+    reserved_reservations = ApartmentReservation.objects.reserved().filter(
+        apartment_uuid=apartment_uuid
+    )
+    return get_apartment_state_from_reserved_reservations(reserved_reservations)
 
 
 def get_apartment_state_of_sale_from_event(event):
