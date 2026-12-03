@@ -13,7 +13,9 @@
  *   backend API when the stored profile id is missing or unknown to Django;
  * - deletes the user's Drupal applications and recreates the scenario
  *   application, if any, as an already sent (locked) application whose
- *   field_backend_id is the scenario backend_uuid.
+ *   field_backend_id is the scenario backend_uuid;
+ * - otherwise creates the scenario draft_application, if any, as an unsent
+ *   draft with stored main and additional applicant values (Drupal only).
  *
  * Must run after load_baseline.php (projects/apartments are looked up by
  * their baseline UUIDs) and while django-app is reachable. The matching
@@ -181,6 +183,56 @@ function e2e_customers_reset_application(UserInterface $user, ?array $applicatio
     return NULL;
   }
 
+  return e2e_customers_create_application($user, $application, $uuids, [
+    'field_backend_id' => $application['backend_uuid'],
+    'field_locked' => 1,
+  ]);
+}
+
+/**
+ * Create the scenario's unsent draft application, if any.
+ *
+ * Applicant values are stored as given (date_of_birth + personal_id), the
+ * same split storage as an application saved through the form.
+ *
+ * @param \Drupal\user\UserInterface $user
+ *   Customer user.
+ * @param array|null $draft
+ *   Scenario draft_application entry, or NULL for none.
+ * @param array $uuids
+ *   Baseline key to UUID maps.
+ *
+ * @return int|null
+ *   Drupal application id, or NULL.
+ */
+function e2e_customers_create_draft(UserInterface $user, ?array $draft, array $uuids): ?int {
+  if ($draft === NULL) {
+    return NULL;
+  }
+  return e2e_customers_create_application($user, $draft, $uuids, [
+    'main_applicant' => [$draft['main_applicant']],
+    'applicant' => empty($draft['applicant']) ? [] : [$draft['applicant']],
+    'field_locked' => 0,
+  ]);
+}
+
+/**
+ * Create an application for one baseline apartment as the given user.
+ *
+ * @param \Drupal\user\UserInterface $user
+ *   Customer user, becomes the owner.
+ * @param array $application
+ *   Entry with baseline "project" and "apartment" keys.
+ * @param array $uuids
+ *   Baseline key to UUID maps.
+ * @param array $fields
+ *   Extra entity field values.
+ *
+ * @return int
+ *   Drupal application id.
+ */
+function e2e_customers_create_application(UserInterface $user, array $application, array $uuids, array $fields): int {
+  $storage = \Drupal::entityTypeManager()->getStorage('asu_application');
   $project = e2e_customers_node($uuids['projects'][$application['project']]);
   $apartment = e2e_customers_node($uuids['apartments'][$application['apartment']]);
   $ownershipType = strtolower($project->get('field_ownership_type')->entity->label());
@@ -190,7 +242,7 @@ function e2e_customers_reset_application(UserInterface $user, ?array $applicatio
   $accountSwitcher = \Drupal::service('account_switcher');
   $accountSwitcher->switchTo($user);
   try {
-    $entity = $storage->create([
+    $entity = $storage->create($fields + [
       'bundle' => $ownershipType,
       'project_id' => (int) $project->id(),
       'project' => (int) $project->id(),
@@ -200,8 +252,6 @@ function e2e_customers_reset_application(UserInterface $user, ?array $applicatio
           'information' => $apartment->get('field_apartment_number')->value,
         ],
       ],
-      'field_backend_id' => $application['backend_uuid'],
-      'field_locked' => 1,
       'status' => 1,
     ]);
     $entity->save();
@@ -227,7 +277,8 @@ function e2e_customers_main(): void {
   foreach ($customers['customers'] as $customer) {
     $user = e2e_customers_upsert_user($customer, $password);
     $profileId = e2e_customers_ensure_profile($user, $customer);
-    $applicationId = e2e_customers_reset_application($user, $customer['application'], $uuids);
+    $applicationId = e2e_customers_reset_application($user, $customer['application'], $uuids)
+      ?? e2e_customers_create_draft($user, $customer['draft_application'] ?? NULL, $uuids);
     printf(
       "[e2e-customers] %s: uid=%d profile=%s application=%s\n",
       $customer['key'],

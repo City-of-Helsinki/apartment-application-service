@@ -39,6 +39,59 @@
         "reservation_state": "submitted",
         "cancellation_reason": null
       }
+    },
+    {
+      "key": "hetu_form",
+      "email": "hetu-form@e2e.invalid",
+      "first_name": "Hetu",
+      "last_name": "E2eHetuForm",
+      "date_of_birth": "1980-01-01",
+      "national_identification_number": "010180-1265",
+      "application": null
+    },
+    {
+      "key": "hetu_draft",
+      "email": "hetu-draft@e2e.invalid",
+      "first_name": "Luonnos",
+      "last_name": "E2eHetuDraft",
+      "date_of_birth": "1980-01-01",
+      "national_identification_number": "010180-1276",
+      "application": null
+    },
+    {
+      "key": "hetu_existing_draft",
+      "email": "hetu-existing-draft@e2e.invalid",
+      "first_name": "Olemassa",
+      "last_name": "E2eHetuExistingDraft",
+      "date_of_birth": "1980-01-01",
+      "national_identification_number": "010180-1287",
+      "application": null,
+      "draft_application": {
+        "project": "hitas_open",
+        "apartment": "hitas-open-d2",
+        "main_applicant": {
+          "first_name": "Olemassa",
+          "last_name": "E2eHetuExistingDraft",
+          "date_of_birth": "1980-01-01",
+          "personal_id": "-1287",
+          "address": "E2e-katu 1",
+          "postal_code": "00100",
+          "city": "Helsinki",
+          "phone": "0400000000",
+          "email": "hetu-existing-draft@e2e.invalid"
+        },
+        "applicant": {
+          "first_name": "Lisa",
+          "last_name": "E2eHetuCoApplicant",
+          "date_of_birth": "2005-04-03",
+          "personal_id": "A140Y",
+          "address": "E2e-katu 1",
+          "postal_code": "00100",
+          "city": "Helsinki",
+          "phone": "0400000001",
+          "email": "hetu-co-applicant@e2e.invalid"
+        }
+      }
     }
   ]
 }
