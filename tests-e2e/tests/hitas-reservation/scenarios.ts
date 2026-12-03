@@ -38,6 +38,13 @@ export interface CustomerScenario {
     apartment: string;
     reservation_state: string;
   } | null;
+  // Unsent Drupal-only application with stored applicant values.
+  draft_application?: {
+    project: string;
+    apartment: string;
+    main_applicant: Record<string, string>;
+    applicant?: Record<string, string>;
+  };
 }
 
 /**
