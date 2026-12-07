@@ -41,6 +41,21 @@
       }
     },
     {
+      "key": "hitas_open_offered",
+      "email": "hitas-open-offered@e2e.invalid",
+      "first_name": "Tarjottu",
+      "last_name": "E2eHitasOpenOffered",
+      "date_of_birth": "1980-01-01",
+      "national_identification_number": "010180-1309",
+      "application": {
+        "backend_uuid": "e2e00020-0000-4000-8000-000000000004",
+        "project": "hitas_open",
+        "apartment": "hitas-open-d3",
+        "reservation_state": "offered",
+        "cancellation_reason": null
+      }
+    },
+    {
       "key": "hetu_form",
       "email": "hetu-form@e2e.invalid",
       "first_name": "Hetu",
@@ -90,6 +105,41 @@
           "city": "Helsinki",
           "phone": "0400000001",
           "email": "hetu-co-applicant@e2e.invalid"
+        }
+      }
+    },
+    {
+      "key": "hetu_invalid_draft",
+      "email": "hetu-invalid-draft@e2e.invalid",
+      "first_name": "Virheellinen",
+      "last_name": "E2eHetuInvalidDraft",
+      "date_of_birth": "1980-01-01",
+      "national_identification_number": "010180-1298",
+      "application": null,
+      "draft_application": {
+        "project": "hitas_open",
+        "apartment": "hitas-open-d2",
+        "main_applicant": {
+          "first_name": "Virheellinen",
+          "last_name": "E2eHetuInvalidDraft",
+          "date_of_birth": "1980-01-01",
+          "personal_id": "-1298",
+          "address": "E2e-katu 1",
+          "postal_code": "00100",
+          "city": "Helsinki",
+          "phone": "0400000000",
+          "email": "hetu-invalid-draft@e2e.invalid"
+        },
+        "applicant": {
+          "first_name": "Lisa",
+          "last_name": "E2eHetuInvalidCoApplicant",
+          "date_of_birth": "2005-04-03",
+          "personal_id": "A140Y",
+          "address": "E2e-katu 1",
+          "postal_code": "00100",
+          "city": "Helsinki",
+          "phone": "0400000001",
+          "email": "hetu-invalid-co-applicant@e2e.invalid"
         }
       }
     }
