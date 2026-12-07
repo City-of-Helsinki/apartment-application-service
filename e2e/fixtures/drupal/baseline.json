@@ -151,6 +151,17 @@
           "sales_price": 220000,
           "debt_free_sales_price": 290000,
           "state_of_sale": "open_for_applications"
+        },
+        {
+          "key": "hitas-open-d3",
+          "uuid": "e2e00004-0000-4000-8000-000000000403",
+          "apartment_number": "D3",
+          "apartment_structure": "1h+kk",
+          "living_area": 32.0,
+          "floor": 3,
+          "sales_price": 110000,
+          "debt_free_sales_price": 140000,
+          "state_of_sale": "open_for_applications"
         }
       ]
     }

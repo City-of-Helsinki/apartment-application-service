@@ -131,9 +131,9 @@ test.describe('ASU-1880: resubmitting an application already sent to Django', ()
     await page
       .locator('select[name="apartment[0][id]"]')
       .selectOption(String(apartment), { force: true, timeout: 5_000 });
-    await page.locator('input[name="main_applicant[0][personal_id]"]').fill(
-      customer.national_identification_number.slice(-4),
-    );
+    await page
+      .locator('input[name="main_applicant[0][national_identification_number]"]')
+      .fill(customer.national_identification_number);
     await page.locator('input[name="main_applicant[0][address]"]').fill('E2E-katu 1');
     await page.locator('input[name="main_applicant[0][postal_code]"]').fill('00100');
     await page.locator('input[name="main_applicant[0][city]"]').fill('Helsinki');
