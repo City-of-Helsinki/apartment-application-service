@@ -129,8 +129,15 @@ async function fillForm(page: Page, mainHetu: string, coApplicantHetu: string | 
     await fillApplicantContact(page, 'applicant');
     await hetuInput(page, 'applicant').fill(coApplicantHetu);
   }
-  await page.locator('input[name="field_agreement_policy[value]"]').check({ force: true });
-  await page.locator('input[name="field_data_agreement_policy[value]"]').check({ force: true });
+  // A forced coordinate click can land on the expanded applicant section, so
+  // the checkboxes are clicked directly.
+  for (const name of ['field_agreement_policy[value]', 'field_data_agreement_policy[value]']) {
+    const checkbox = page.locator(`input[name="${name}"]`);
+    if (!(await checkbox.isChecked())) {
+      await checkbox.dispatchEvent('click');
+    }
+    await expect(checkbox).toBeChecked();
+  }
 }
 
 /**
@@ -294,6 +301,30 @@ test.describe('ASU-1962: HETU of existing applications', () => {
     await expect(page).toHaveURL(/\/application\/\d+\/edit/);
 
     await expect(hetuInput(page, 'main_applicant')).toHaveValue('010180-1287');
+    await expect(hetuInput(page, 'applicant')).toHaveValue('030405A140Y');
+  });
+
+  test('saving a draft with invalid HETUs keeps the stored ones', async ({ page, request }) => {
+    // Draft saving skips validation; invalid input must not wipe the stored
+    // main 1980-01-01 + "-1298" and additional 2005-04-03 + "A140Y".
+    const customer = customerScenario('hetu_invalid_draft');
+    const project = await projectNid(request, 'hitas_open');
+    await loginAsCustomer(page, customer);
+
+    await page.goto(`/fi/application/add/hitas/${project}`);
+    await expect(page).toHaveURL(/\/application\/\d+\/edit/);
+    await hetuInput(page, 'main_applicant').fill('010180-1299');
+    await hetuInput(page, 'applicant').fill('0304051');
+
+    await page.locator('[name="submit-draft"]').click();
+    await page.waitForLoadState('domcontentloaded');
+    await expect(page).not.toHaveURL(/\/edit/);
+    // The user is told the typed codes were not saved.
+    await expect(page.getByText('Henkilötunnusta ei tallennettu, koska se on virheellinen.', { exact: false }).first()).toBeVisible();
+
+    await page.goto(`/fi/application/add/hitas/${project}`);
+    await expect(page).toHaveURL(/\/application\/\d+\/edit/);
+    await expect(hetuInput(page, 'main_applicant')).toHaveValue(customer.national_identification_number);
     await expect(hetuInput(page, 'applicant')).toHaveValue('030405A140Y');
   });
 

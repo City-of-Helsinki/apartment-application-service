@@ -5,7 +5,8 @@ For every customer with an application this creates a customer, an
 application (external_uuid == the scenario backend_uuid, which is also the
 Drupal application's field_backend_id), its primary applicant, one
 application apartment and a reservation in the scenario state, with the
-state change history a real reservation would have.
+state change history a real reservation would have. An "offered" reservation
+also gets a pending offer.
 
 The profile is looked up by email; it is created by
 e2e/fixtures/drupal/load_customers.php through the backend API, so that
@@ -21,13 +22,14 @@ container) since this script lives outside the project directory.
 import json
 import os
 import sys
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 BASELINE_FILE = FIXTURES_DIR / "drupal" / "baseline.json"
 CUSTOMERS_FILE = FIXTURES_DIR / "drupal" / "customers.json"
 HANDLER = "E2E seed"
+OFFER_VALID_DAYS = 14
 
 
 def apartment_uuids_by_key():
@@ -63,6 +65,7 @@ def seed_customer(customer, apartment_uuid):
         Applicant,
         Application,
         ApplicationApartment,
+        Offer,
     )
     from customer.models import Customer
     from users.models import Profile
@@ -134,6 +137,15 @@ def seed_customer(customer, apartment_uuid):
         )
         reservation.queue_position = None
         reservation.save(update_fields=("queue_position",))
+    elif state == ApartmentReservationState.OFFERED:
+        # Not services.offer.create_offer: it needs Django's apartment index
+        # and cancels the customer's other reservations.
+        Offer.objects.create(
+            apartment_reservation=reservation,
+            valid_until=date.today() + timedelta(days=OFFER_VALID_DAYS),
+            handler=HANDLER,
+        )
+        reservation.set_state(state)
     elif state != ApartmentReservationState.SUBMITTED:
         reservation.set_state(state)
     print(
