@@ -3,6 +3,7 @@ django-cors-headers
 django-enumfields2
 django-environ
 django-etuovi
+django-logger-extra
 django-resilient-logger
 # temporary
 git+https://github.com/City-of-Helsinki/django-oikotie.git@main

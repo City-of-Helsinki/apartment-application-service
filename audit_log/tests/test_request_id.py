@@ -28,9 +28,20 @@ def _get_own_profile(api_client, profile, **extra):
                     response (Response): The API response
     """
     api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
-    return api_client.get(
-        reverse("users:profile-detail", args=(mask_uuid(profile.pk),)), **extra
-    )
+    return api_client.get(_profile_detail_url(profile), **extra)
+
+
+def _profile_detail_url(profile):
+    """
+    Return the profile detail URL for the given profile.
+
+            Parameters:
+                    profile (Profile): Profile whose pk may be a str (fixture id)
+
+            Returns:
+                    url (str): Masked profile detail URL
+    """
+    return reverse("users:profile-detail", args=(mask_uuid(UUID(str(profile.pk))),))
 
 
 def _assert_uuid4(value):
@@ -121,8 +132,7 @@ def test_x_request_id_stored_for_forbidden_audit_entry(profile, api_client):
     - A request writing a FORBIDDEN entry (unauthenticated) also gets request_id
     """
     response = api_client.get(
-        reverse("users:profile-detail", args=(mask_uuid(profile.pk),)),
-        HTTP_X_REQUEST_ID="forbidden-req-1",
+        _profile_detail_url(profile), HTTP_X_REQUEST_ID="forbidden-req-1"
     )
     assert response.status_code == 401
     entry = ResilientLogEntry.objects.get()
