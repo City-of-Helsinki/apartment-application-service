@@ -226,6 +226,7 @@ INSTALLED_APPS = [
     "drf_spectacular",
     "pgcrypto",
     "resilient_logger",
+    "logger_extra",
     "sanitized_dump",
     # local apps
     "apartment",
@@ -245,6 +246,7 @@ if DEBUG and is_module_available("django_extensions"):
 
 
 MIDDLEWARE = [
+    "logger_extra.middleware.XRequestIdMiddleware",
     "django.middleware.security.SecurityMiddleware",
     "whitenoise.middleware.WhiteNoiseMiddleware",
     "django.contrib.sessions.middleware.SessionMiddleware",

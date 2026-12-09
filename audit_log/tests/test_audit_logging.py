@@ -6,7 +6,7 @@ import pytest
 from django.conf import settings
 from django.contrib.auth.models import AnonymousUser
 from resilient_logger.models import ResilientLogEntry
-from resilient_logger.sources import ResilientLogSource
+from resilient_logger.sources.resilient_log_source_entry import ResilientLogSourceEntry
 
 from audit_log import audit_logging
 from audit_log.enums import Operation, Status
@@ -109,7 +109,7 @@ def test_log_status(fixed_datetime, profile, status):
 def test_log_origin(fixed_datetime, profile):
     audit_logging.log(profile, Operation.READ, profile, get_time=fixed_datetime)
     entry = ResilientLogEntry.objects.get()
-    document = ResilientLogSource(entry).get_document()
+    document = ResilientLogSourceEntry(entry).get_document()
     assert document["audit_event"]["origin"] == settings.RESILIENT_LOGGER["origin"]
 
 
