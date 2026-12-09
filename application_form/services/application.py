@@ -349,9 +349,15 @@ def update_profile_from_application_data(profile: Profile, data: dict) -> None:
     """
     Update Profile from application data.
 
-    Currently only fills the ssn_suffix field if it's empty in the
-    profile.
+    Fills ssn_suffix and email from the applicant data if they are empty in
+    the profile. Existing values are never overwritten.
     """
+    # Offer emails are sent only to Profile.email.
+    email = (data.get("applicant", {}).get("email") or "").strip()
+    if not (profile.email or "").strip() and email:
+        profile.email = email
+        profile.save(update_fields=["email"])
+
     ssn_suffix = data.get("applicant", {}).get("ssn_suffix")
     if not profile.ssn_suffix and ssn_suffix:
         profile.ssn_suffix = ssn_suffix
