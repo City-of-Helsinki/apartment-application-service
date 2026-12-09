@@ -127,6 +127,57 @@ def test_application_post_fills_empty_profile_email(
 
 
 @pytest.mark.django_db
+def test_application_post_filling_profile_email_bumps_updated_at(
+    api_client, elastic_single_project_with_apartments
+):
+    """
+    - Profile email is empty and updated_at is in the past.
+    - After posting an application, profile email is filled and updated_at is bumped.
+    """
+    profile = ProfileFactory(email="")
+    past = timezone.now() - timedelta(days=30)
+    Profile.objects.filter(pk=profile.pk).update(updated_at=past)
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.email == "applicant@example.com"
+    assert profile.updated_at > past
+
+
+@pytest.mark.django_db
+def test_application_post_existing_profile_email_keeps_updated_at(
+    api_client, elastic_single_project_with_apartments
+):
+    """
+    - Profile has an email and ssn_suffix matching the application data.
+    - Posting an application does not save the profile, so updated_at is unchanged.
+    """
+    profile = ProfileFactory(email="profile@example.com")
+    past = timezone.now() - timedelta(days=30)
+    Profile.objects.filter(pk=profile.pk).update(updated_at=past)
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+    assert data["applicant"]["ssn_suffix"] == profile.ssn_suffix
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.email == "profile@example.com"
+    assert profile.updated_at == past
+
+
+@pytest.mark.django_db
 def test_application_post_keeps_existing_profile_email(
     api_client, elastic_single_project_with_apartments
 ):

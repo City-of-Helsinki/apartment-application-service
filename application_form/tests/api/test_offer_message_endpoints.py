@@ -1,4 +1,5 @@
 from datetime import timedelta
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
@@ -186,6 +187,58 @@ def test_pending_messages_marks_offers_without_recipients(
     assert len(response.data) == 0
     offer.refresh_from_db()
     assert offer.message_sent_at is not None
+
+
+@pytest.mark.django_db
+@patch("sentry_sdk.capture_message")
+def test_pending_messages_without_recipients_reports_to_sentry(
+    mock_capture_message,
+    drupal_server_api_client,
+):
+    """
+    - Offer with no recipient emails triggers one debug-level Sentry message.
+    - Sentry payload contains no personal data (email, names).
+    """
+    today = timezone.localdate()
+    _, _, profile, _ = _create_pending_offer(
+        valid_until=today + timedelta(days=7),
+        primary_email="",
+    )
+
+    response = drupal_server_api_client.get(
+        reverse("application_form:pending_offer_messages"),
+    )
+
+    assert response.status_code == 200
+    mock_capture_message.assert_called_once_with(
+        "Offer email not sent: no recipient emails",
+        level="debug",
+    )
+    call_repr = str(mock_capture_message.call_args)
+    assert "@" not in call_repr
+    assert profile.first_name not in call_repr
+    assert profile.last_name not in call_repr
+
+
+@pytest.mark.django_db
+@patch("sentry_sdk.capture_message")
+def test_pending_messages_with_recipients_does_not_report_to_sentry(
+    mock_capture_message,
+    drupal_server_api_client,
+):
+    """
+    - Offer with recipient emails is returned and no Sentry message is sent.
+    """
+    today = timezone.localdate()
+    _create_pending_offer(valid_until=today + timedelta(days=7))
+
+    response = drupal_server_api_client.get(
+        reverse("application_form:pending_offer_messages"),
+    )
+
+    assert response.status_code == 200
+    assert len(response.data) == 1
+    mock_capture_message.assert_not_called()
 
 
 @pytest.mark.django_db
