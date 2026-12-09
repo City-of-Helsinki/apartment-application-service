@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 from datetime import timezone as datetime_timezone
 from typing import Optional
 
+import sentry_sdk
 from dateutil import parser
 from django.conf import settings
 from django.contrib.auth import get_user_model
@@ -1780,11 +1781,16 @@ def _get_pending_offer_messages():
             if p and p.email
         ]
         if not recipients:
-            _logger.warning(
-                "Marking offer %s message as sent: no recipient emails.",
-                offer.id,
-            )
-            _try_claim_offer_message(offer.id)
+            if _try_claim_offer_message(offer.id):
+                _logger.warning(
+                    "Marking offer %s message as sent: no recipient emails.",
+                    offer.id,
+                )
+                with sentry_sdk.push_scope() as scope:
+                    scope.set_context("offer_email_not_sent", {"offer_id": offer.id})
+                    sentry_sdk.capture_message(
+                        "Offer email not sent: no recipient emails", level="debug"
+                    )
             continue
         subject, body = get_offer_message_subject_and_body(
             reservation,

@@ -190,20 +190,24 @@ def test_pending_messages_marks_offers_without_recipients(
 
 
 @pytest.mark.django_db
+@patch("sentry_sdk.push_scope")
 @patch("sentry_sdk.capture_message")
 def test_pending_messages_without_recipients_reports_to_sentry(
     mock_capture_message,
+    mock_push_scope,
     drupal_server_api_client,
 ):
     """
     - Offer with no recipient emails triggers one debug-level Sentry message.
+    - Scope context is set once with only the offer id.
     - Sentry payload contains no personal data (email, names).
     """
     today = timezone.localdate()
-    _, _, profile, _ = _create_pending_offer(
+    offer, _, profile, _ = _create_pending_offer(
         valid_until=today + timedelta(days=7),
         primary_email="",
     )
+    scope = mock_push_scope.return_value.__enter__.return_value
 
     response = drupal_server_api_client.get(
         reverse("application_form:pending_offer_messages"),
@@ -214,10 +218,47 @@ def test_pending_messages_without_recipients_reports_to_sentry(
         "Offer email not sent: no recipient emails",
         level="debug",
     )
-    call_repr = str(mock_capture_message.call_args)
-    assert "@" not in call_repr
-    assert profile.first_name not in call_repr
-    assert profile.last_name not in call_repr
+    scope.set_context.assert_called_once_with(
+        "offer_email_not_sent", {"offer_id": offer.id}
+    )
+    for call_repr in (
+        str(mock_capture_message.call_args),
+        str(scope.set_context.call_args),
+    ):
+        assert "@" not in call_repr
+        assert profile.first_name not in call_repr
+        assert profile.last_name not in call_repr
+
+
+@pytest.mark.django_db
+@patch(
+    "application_form.api.sales.views._try_claim_offer_message",
+    return_value=False,
+)
+@patch("sentry_sdk.capture_message")
+def test_pending_messages_without_recipients_skips_sentry_when_claim_fails(
+    mock_capture_message,
+    mock_try_claim,
+    drupal_server_api_client,
+):
+    """
+    - Offer with no recipient emails is already claimed by a concurrent run.
+    - No Sentry message is sent, preventing duplicate reports.
+    """
+    today = timezone.localdate()
+    offer, _, _, _ = _create_pending_offer(
+        valid_until=today + timedelta(days=7),
+        primary_email="",
+    )
+
+    response = drupal_server_api_client.get(
+        reverse("application_form:pending_offer_messages"),
+    )
+
+    assert response.status_code == 200
+    assert response.data == []
+    mock_try_claim.assert_called_once_with(offer.id)
+    mock_capture_message.assert_not_called()
 
 
 @pytest.mark.django_db

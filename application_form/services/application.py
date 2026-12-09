@@ -350,23 +350,28 @@ def update_profile_from_application_data(profile: Profile, data: dict) -> None:
     Update Profile from application data.
 
     Fills ssn_suffix and email from the applicant data if they are empty in
-    the profile. Existing values are never overwritten.
+    the profile. Existing values are never overwritten. Changes are saved
+    once, bumping updated_at.
     """
+    changed = []
     # Offer emails are sent only to Profile.email.
     email = (data.get("applicant", {}).get("email") or "").strip()
     if not (profile.email or "").strip() and email:
         profile.email = email
-        profile.save(update_fields=["email"])
+        changed.append("email")
 
     ssn_suffix = data.get("applicant", {}).get("ssn_suffix")
     if not profile.ssn_suffix and ssn_suffix:
         profile.ssn_suffix = ssn_suffix
-        profile.save(update_fields=["ssn_suffix"])
+        changed.append("ssn_suffix")
     elif profile.ssn_suffix != ssn_suffix:
         _logger.warning(
             "Profile %s has a different ssn_suffix than the application data",
             profile.pk,
         )
+
+    if changed:
+        profile.save(update_fields=[*changed, "updated_at"])
 
 
 def get_ordered_applications(apartment_uuid: uuid.UUID) -> QuerySet:
