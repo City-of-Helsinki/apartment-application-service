@@ -103,6 +103,165 @@ def test_application_post_sets_nin(api_client, elastic_single_project_with_apart
     assert len(profile.national_identification_number) == 11
 
 
+@pytest.mark.parametrize("profile_email", ("", "   "))
+@pytest.mark.django_db
+def test_application_post_fills_empty_profile_email(
+    api_client, elastic_single_project_with_apartments, profile_email
+):
+    """
+    - Profile email is empty or whitespace-only.
+    - After posting an application, profile email equals the applicant email.
+    """
+    profile = ProfileFactory(email=profile_email)
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.email == "applicant@example.com"
+
+
+@pytest.mark.django_db
+def test_application_post_filling_profile_email_bumps_updated_at(
+    api_client, elastic_single_project_with_apartments
+):
+    """
+    - Profile email is empty and updated_at is in the past.
+    - After posting an application, profile email is filled and updated_at is bumped.
+    """
+    profile = ProfileFactory(email="")
+    past = timezone.now() - timedelta(days=30)
+    Profile.objects.filter(pk=profile.pk).update(updated_at=past)
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.email == "applicant@example.com"
+    assert profile.updated_at > past
+
+
+@pytest.mark.django_db
+def test_application_post_filling_profile_ssn_suffix_bumps_updated_at(
+    api_client, elastic_single_project_with_apartments
+):
+    """
+    - Profile has an email but empty ssn_suffix, and updated_at is in the past.
+    - After posting an application, ssn_suffix is filled and updated_at is bumped.
+    """
+    profile = ProfileFactory(email="profile@example.com")
+    data = create_application_data(profile)
+    profile.national_identification_number = ""
+    profile.save(update_fields=["national_identification_number"])
+    past = timezone.now() - timedelta(days=30)
+    Profile.objects.filter(pk=profile.pk).update(updated_at=past)
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.ssn_suffix == data["applicant"]["ssn_suffix"]
+    assert profile.updated_at > past
+
+
+@pytest.mark.django_db
+def test_application_post_filling_profile_email_and_ssn_suffix_saves_once(
+    api_client, elastic_single_project_with_apartments
+):
+    """
+    - Profile has empty email and empty ssn_suffix.
+    - Posting an application saves the profile exactly once.
+    - That save's update_fields include email, ssn_suffix and updated_at.
+    """
+    profile = ProfileFactory(email="")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+    profile.national_identification_number = ""
+    profile.save(update_fields=["national_identification_number"])
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    original_save = Profile.save
+
+    with patch.object(
+        Profile, "save", autospec=True, side_effect=original_save
+    ) as mock_save:
+        response = api_client.post(
+            reverse("application_form:application-list"), data, format="json"
+        )
+
+    assert response.status_code == 201, response.data
+    # ProfileFactory leaves pk as str; the view-loaded instance has a UUID pk.
+    profile_saves = [
+        c for c in mock_save.call_args_list if str(c.args[0].pk) == str(profile.pk)
+    ]
+    assert len(profile_saves) == 1
+    update_fields = profile_saves[0].kwargs["update_fields"]
+    assert {"email", "ssn_suffix", "updated_at"} <= set(update_fields)
+    profile.refresh_from_db()
+    assert profile.email == "applicant@example.com"
+    assert profile.ssn_suffix == data["applicant"]["ssn_suffix"]
+
+
+@pytest.mark.django_db
+def test_application_post_existing_profile_email_keeps_updated_at(
+    api_client, elastic_single_project_with_apartments
+):
+    """
+    - Profile has an email and ssn_suffix matching the application data.
+    - Posting an application does not save the profile, so updated_at is unchanged.
+    """
+    profile = ProfileFactory(email="profile@example.com")
+    past = timezone.now() - timedelta(days=30)
+    Profile.objects.filter(pk=profile.pk).update(updated_at=past)
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+    assert data["applicant"]["ssn_suffix"] == profile.ssn_suffix
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.email == "profile@example.com"
+    assert profile.updated_at == past
+
+
+@pytest.mark.django_db
+def test_application_post_keeps_existing_profile_email(
+    api_client, elastic_single_project_with_apartments
+):
+    """
+    - Profile already has an email.
+    - Posting an application with a different applicant email keeps it unchanged.
+    """
+    profile = ProfileFactory(email="profile@example.com")
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.email == "profile@example.com"
+
+
 @pytest.mark.parametrize("already_existing_customer", (False, True))
 @pytest.mark.django_db
 def test_application_post_single_profile_customer(
