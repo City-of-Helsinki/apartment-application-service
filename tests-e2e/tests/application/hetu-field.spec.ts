@@ -22,11 +22,11 @@ type ApplicantSlot = 'main_applicant' | 'applicant';
 // Finnish UI texts (English source strings in parentheses):
 // - "Henkilötunnus" (Personal identity code): field label.
 // - format error ("The personal identity code is in the wrong format. Enter
-//   the whole personal identity code, for example 131052-308T.").
+//   the whole personal identity code, for example 110492-919P.").
 // - checksum error ("The check character of the personal identity code does
 //   not match. Check the personal identity code.").
 const HETU_LABEL = /Henkilötunnus/;
-const FORMAT_ERROR = 'Henkilötunnus on väärässä muodossa. Anna koko henkilötunnus, esimerkiksi 131052-308T.';
+const FORMAT_ERROR = 'Henkilötunnus on väärässä muodossa. Anna koko henkilötunnus, esimerkiksi 110492-919P.';
 const CHECKSUM_ERROR = 'Henkilötunnuksen tarkistusmerkki ei täsmää. Tarkista henkilötunnus.';
 
 // Valid codes with each century marker family (classic, 2023 additions).
