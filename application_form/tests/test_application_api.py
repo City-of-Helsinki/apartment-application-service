@@ -103,6 +103,51 @@ def test_application_post_sets_nin(api_client, elastic_single_project_with_apart
     assert len(profile.national_identification_number) == 11
 
 
+@pytest.mark.parametrize("profile_email", ("", "   "))
+@pytest.mark.django_db
+def test_application_post_fills_empty_profile_email(
+    api_client, elastic_single_project_with_apartments, profile_email
+):
+    """
+    - Profile email is empty or whitespace-only.
+    - After posting an application, profile email equals the applicant email.
+    """
+    profile = ProfileFactory(email=profile_email)
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.email == "applicant@example.com"
+
+
+@pytest.mark.django_db
+def test_application_post_keeps_existing_profile_email(
+    api_client, elastic_single_project_with_apartments
+):
+    """
+    - Profile already has an email.
+    - Posting an application with a different applicant email keeps it unchanged.
+    """
+    profile = ProfileFactory(email="profile@example.com")
+    api_client.credentials(HTTP_AUTHORIZATION=f"Bearer {_create_token(profile)}")
+    data = create_application_data(profile)
+    data["applicant"]["email"] = "applicant@example.com"
+
+    response = api_client.post(
+        reverse("application_form:application-list"), data, format="json"
+    )
+
+    assert response.status_code == 201, response.data
+    profile.refresh_from_db()
+    assert profile.email == "profile@example.com"
+
+
 @pytest.mark.parametrize("already_existing_customer", (False, True))
 @pytest.mark.django_db
 def test_application_post_single_profile_customer(
