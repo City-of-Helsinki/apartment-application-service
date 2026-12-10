@@ -83,6 +83,14 @@ class TestDrupalSearchClient(DrupalSearchClient):
         for key, value in params.items():
             if key in {"limit", "offset", "include_archived", "archived_only"}:
                 continue
+            if key == "archived_only":
+                if bool(value):
+                    filtered = [
+                        obj
+                        for obj in filtered
+                        if bool(getattr(obj, "project_archived", False))
+                    ]
+                continue
             filtered = [obj for obj in filtered if is_match(obj, key, value)]
         return filtered
 

@@ -13,7 +13,22 @@ from application_form.models import Applicant
 
 
 class SSNSuffixValidator:
-    valid_century_signs = ["+", "-", "A"]
+    # Signs added in 2023: Y X W V U (1900s) and B C D E F (2000s).
+    valid_century_signs = [
+        "+",
+        "-",
+        "Y",
+        "X",
+        "W",
+        "V",
+        "U",
+        "A",
+        "B",
+        "C",
+        "D",
+        "E",
+        "F",
+    ]
 
     def __init__(self, date_of_birth: date):
         self.date_of_birth = date_of_birth
