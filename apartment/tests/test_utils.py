@@ -1,13 +1,7 @@
-import pytest
-
 from apartment.elastic import queries
 from apartment.elastic.documents import ApartmentDocument
-from apartment.enums import ApartmentState
 from apartment.tests.factories import add_to_store, ApartmentDocumentFactory
 from apartment.tests.utils import TestDrupalSearchClient
-from apartment.utils import get_apartment_state_from_apartment_uuid
-from application_form.enums import ApartmentReservationState
-from application_form.tests.factories import ApartmentReservationFactory
 
 
 class TestQueries:
