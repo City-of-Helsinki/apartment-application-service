@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 import pytest
 from django.contrib.auth.models import Group
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from rest_framework import status
 
@@ -21,7 +23,10 @@ from application_form.tests.factories import (
     ApplicantFactory,
     ApplicationFactory,
 )
-from customer.api.sales.views import CustomerViewSet
+from customer.api.sales.views import (
+    _resolve_customer_group_customer_ids,
+    CustomerViewSet,
+)
 from customer.models import Customer, CustomerComment
 from customer.tests.factories import CustomerFactory
 from customer.tests.utils import assert_customer_list_match_data
@@ -1395,3 +1400,354 @@ def test_customer_comments_aggregates_strict_safe_pair_group(
     assert response.status_code == status.HTTP_200_OK
     returned_ids = {item["id"] for item in response.data}
     assert returned_ids == {comment_1.id, comment_2.id}
+
+
+def _count_customer_queries(captured: CaptureQueriesContext) -> int:
+    """
+    Return the number of captured queries that touch the customer table.
+
+            Parameters:
+                    captured (CaptureQueriesContext): Captured queries
+
+            Returns:
+                    count (int): Queries whose SQL contains "customer_customer"
+    """
+    return sum(
+        1 for query in captured.captured_queries if "customer_customer" in query["sql"]
+    )
+
+
+def _count_hetu_filter_queries(captured: CaptureQueriesContext) -> int:
+    """
+    Return the number of captured customer queries filtering on hetu.
+
+            Parameters:
+                    captured (CaptureQueriesContext): Captured queries
+
+            Returns:
+                    count (int): Customer queries with national_identification_number
+                    in the WHERE clause
+    """
+    count = 0
+    for query in captured.captured_queries:
+        sql = query["sql"]
+        if "customer_customer" not in sql or " WHERE " not in sql:
+            continue
+        where_clause = sql.split(" WHERE ", 1)[1]
+        if "national_identification_number" in where_clause:
+            count += 1
+    return count
+
+
+def _resolve_with_query_count(customer: Customer) -> tuple[list[int], int]:
+    """
+    Resolve a customer's group and count the customer table queries it runs.
+
+            Parameters:
+                    customer (Customer): Customer to resolve
+
+            Returns:
+                    result (tuple): Grouped customer ids and customer query count
+    """
+    with CaptureQueriesContext(connection) as captured:
+        grouped_ids = _resolve_customer_group_customer_ids(customer)
+    return grouped_ids, _count_customer_queries(captured)
+
+
+@pytest.mark.django_db
+def test_resolve_group_couple_without_duplicates_runs_one_query():
+    """
+    Couple customer without duplicates resolves to itself with one hetu query.
+
+    - Customer has distinct hetus on primary and secondary profiles.
+    - No other customer shares either hetu.
+    - Result is [customer.id] and exactly one customer_customer query runs.
+    """
+    customer = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number="150190A111K"),
+        secondary_profile=ProfileFactory(national_identification_number="200292A222L"),
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number="010101A333M"),
+        secondary_profile=None,
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer)
+
+    assert grouped_ids == [customer.id]
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("swapped", (False, True))
+def test_resolve_group_strict_safe_pair_runs_one_query(swapped):
+    """
+    Strict safe pair is grouped with one hetu query.
+
+    - Two customers share the same two hetus (primary/secondary swapped or not).
+    - Neither hetu appears with any other partner.
+    - Result is both ids sorted and exactly one customer_customer query runs.
+    """
+    hetu_a = "150190A111K"
+    hetu_b = "200292A222L"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    customer_2 = CustomerFactory(
+        primary_profile=ProfileFactory(
+            national_identification_number=hetu_b if swapped else hetu_a
+        ),
+        secondary_profile=ProfileFactory(
+            national_identification_number=hetu_a if swapped else hetu_b
+        ),
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer_1)
+
+    assert grouped_ids == sorted([customer_1.id, customer_2.id])
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_safe_solo_runs_one_query():
+    """
+    Safe-solo duplicates are grouped with one hetu query.
+
+    - Two solo customers share one hetu.
+    - The hetu never appears with a partner.
+    - Result is both ids sorted and exactly one customer_customer query runs.
+    """
+    shared_hetu = "311299A1234"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    customer_2 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer_2)
+
+    assert grouped_ids == sorted([customer_1.id, customer_2.id])
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_solo_hetu_also_paired_elsewhere_is_not_grouped():
+    """
+    Hetu that is solo in one customer and paired in another is not grouped.
+
+    - Customer 1 is solo with hetu A.
+    - Customer 2 has hetu A together with partner hetu B.
+    - Result is [customer_1.id] and exactly one customer_customer query runs.
+    """
+    hetu_a = "311299A1234"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=None,
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number="200292A222L"),
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer_1)
+
+    assert grouped_ids == [customer_1.id]
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_pair_with_third_partner_is_not_grouped():
+    """
+    Same hetu pair in two customers is not grouped when a hetu has another partner.
+
+    - Customers 1 and 2 both have hetus A+B.
+    - Customer 3 has hetu A together with a third person's hetu C.
+    - Result is [customer_1.id] and exactly one customer_customer query runs.
+    """
+    hetu_a = "150190A111K"
+    hetu_b = "200292A222L"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number="010101A333M"),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_a),
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer_1)
+
+    assert grouped_ids == [customer_1.id]
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_customer_without_hetu_runs_no_query():
+    """
+    Customer without any hetu resolves to itself without querying customers.
+
+    - Primary profile has an empty hetu and there is no secondary profile.
+    - Result is [customer.id] and no customer_customer query runs.
+    """
+    customer = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=""),
+        secondary_profile=None,
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer)
+
+    assert grouped_ids == [customer.id]
+    assert query_count == 0
+
+
+@pytest.mark.django_db
+def test_resolve_group_is_cached_for_all_group_members():
+    """
+    Resolved group is cached in the Django cache for every group member.
+
+    - First call for customer 1 resolves a safe-solo group.
+    - Second call for customer 1 runs no customer_customer query, same ids.
+    - Call for customer 2 (other group member) runs no customer_customer query.
+    """
+    shared_hetu = "311299A1234"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    customer_2 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    expected_ids = sorted([customer_1.id, customer_2.id])
+
+    first_ids, _ = _resolve_with_query_count(customer_1)
+    second_ids, second_query_count = _resolve_with_query_count(customer_1)
+    other_ids, other_query_count = _resolve_with_query_count(customer_2)
+
+    assert first_ids == expected_ids
+    assert second_ids == expected_ids
+    assert second_query_count == 0
+    assert other_ids == expected_ids
+    assert other_query_count == 0
+
+
+@pytest.mark.django_db
+def test_customer_apartment_reservations_next_page_skips_hetu_queries(
+    sales_ui_salesperson_api_client,
+):
+    """
+    Next reservations page reuses the cached customer group.
+
+    - Customer pair has reservations spread over two pages (page_size=1).
+    - Page 1 request resolves the group.
+    - Page 2 request runs no customer_customer query filtering on hetu.
+    """
+    hetu_a = "150190A111K"
+    hetu_b = "200292A222L"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    customer_2 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    apartment = ApartmentDocumentFactory()
+    for position, customer in enumerate((customer_1, customer_2), start=1):
+        ApartmentReservationFactory(
+            customer=customer,
+            apartment_uuid=apartment.uuid,
+            application_apartment__apartment_uuid=apartment.uuid,
+            list_position=position,
+        )
+    url = reverse(
+        "customer:sales-customer-apartment-reservations", args=(customer_1.pk,)
+    )
+
+    with patch("apartment.elastic.queries.get_apartment", return_value=apartment):
+        first_response = sales_ui_salesperson_api_client.get(
+            url + "?page=1&page_size=1", format="json"
+        )
+        with CaptureQueriesContext(connection) as captured:
+            second_response = sales_ui_salesperson_api_client.get(
+                url + "?page=2&page_size=1", format="json"
+            )
+
+    assert first_response.status_code == status.HTTP_200_OK
+    assert first_response.data["count"] == 2
+    assert second_response.status_code == status.HTTP_200_OK
+    assert len(second_response.data["results"]) == 1
+    assert _count_hetu_filter_queries(captured) == 0
+
+
+@pytest.mark.django_db
+def test_resolve_group_pair_with_whitespace_variant_hetu_is_not_grouped():
+    """
+    Pair whose stored hetu differs only by whitespace is not grouped.
+
+    - Customer A has hetus X+Y.
+    - Customer B has X+" Y" (raw stored value with a leading space).
+    - Old exact database pair filter did not match B, so result is [A.id].
+    """
+    hetu_x = "150190A111K"
+    hetu_y = "200292A222L"
+    customer_a = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_x),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_y),
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_x),
+        secondary_profile=ProfileFactory(national_identification_number=f" {hetu_y}"),
+    )
+
+    assert _resolve_customer_group_customer_ids(customer_a) == [customer_a.id]
+
+
+@pytest.mark.django_db
+def test_customer_comment_create_ignores_stale_cached_group(
+    sales_ui_salesperson_api_client,
+):
+    """
+    Comment write resolves the group freshly instead of using a stale cache.
+
+    - Safe-solo group A,B (A.id < B.id) is resolved for B and cached.
+    - Group is broken by giving A a partner with another hetu.
+    - POST comment for B is saved on B, not on canonical A from the stale cache.
+    """
+    shared_hetu = "311299A1234"
+    customer_a = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    customer_b = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    assert customer_a.id < customer_b.id
+    assert _resolve_customer_group_customer_ids(customer_b) == [
+        customer_a.id,
+        customer_b.id,
+    ]
+
+    customer_a.secondary_profile = ProfileFactory(
+        national_identification_number="200292A222L"
+    )
+    customer_a.save()
+
+    response = sales_ui_salesperson_api_client.post(
+        reverse("customer:customer-comments", kwargs={"customer_pk": customer_b.pk}),
+        data={"content": "after split"},
+        format="json",
+    )
+
+    assert response.status_code == status.HTTP_201_CREATED
+    comment = CustomerComment.objects.get(content="after split")
+    assert comment.customer_id == customer_b.id
