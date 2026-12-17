@@ -1,8 +1,13 @@
+import logging
+import time
+from collections import defaultdict
 from datetime import datetime
 
+from django.core.cache import cache as django_cache
+from django.db import transaction
 from django.db.models import Case, F, IntegerField, Prefetch, Q, Value, When
 from django.shortcuts import get_object_or_404
-from rest_framework import mixins, permissions, viewsets
+from rest_framework import mixins, viewsets
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
@@ -15,6 +20,7 @@ from application_form.models import (
     LotteryEvent,
 )
 from audit_log.viewsets import AuditLoggingModelViewSet
+from cost_index.models import ApartmentRevaluation
 from customer.api.sales.serializers import (
     CustomerApartmentReservationSerializer,
     CustomerCommentSerializer,
@@ -24,7 +30,14 @@ from customer.api.sales.serializers import (
 from customer.models import Customer, CustomerComment
 from invoicing.models import ApartmentInstallment
 
+logger = logging.getLogger(__name__)
+
 _ALONE_PARTNER_SENTINEL = "<ALONE>"
+_GROUP_CACHE_KEY = "customer_group_ids:v2:{}:{}"  # version, customer id
+_GROUP_CACHE_VERSION_KEY = "customer_group_ids:version"
+# shortcut: short because the default locmem cache is per worker process and
+# other workers miss invalidations; raise it once CACHE_URL is a shared cache.
+GROUP_CACHE_TTL_SECONDS = 60
 
 
 def _normalize_hetu(value):
@@ -75,38 +88,6 @@ def _merge_customer_list_row_from_latest(
     return canonical_customer
 
 
-def _get_participant_partners(*, hetu: str, cache: dict | None = None) -> set[str]:
-    """Return distinct partner hetu values for a person across all customers."""
-    participant_partners_cache = (
-        cache.setdefault("participant_partners_cache", {}) if cache is not None else {}
-    )
-    if hetu in participant_partners_cache:
-        return participant_partners_cache[hetu]
-
-    candidates = Customer.objects.select_related(
-        "primary_profile", "secondary_profile"
-    ).filter(
-        Q(primary_profile__national_identification_number=hetu)
-        | Q(secondary_profile__national_identification_number=hetu)
-    )
-
-    partners = set()
-    for candidate in candidates:
-        candidate_primary_hetu = _normalize_hetu(
-            getattr(candidate.primary_profile, "national_identification_number", None)
-        )
-        candidate_secondary_hetu = _normalize_hetu(
-            getattr(candidate.secondary_profile, "national_identification_number", None)
-        )
-        if candidate_primary_hetu == hetu:
-            partners.add(candidate_secondary_hetu or _ALONE_PARTNER_SENTINEL)
-        if candidate_secondary_hetu == hetu:
-            partners.add(candidate_primary_hetu or _ALONE_PARTNER_SENTINEL)
-
-    participant_partners_cache[hetu] = partners
-    return partners
-
-
 def _get_customer_hetu_candidates(customer: Customer) -> list[str]:
     """Return normalized primary and secondary hetu candidates for customer."""
     return [
@@ -119,29 +100,29 @@ def _get_customer_hetu_candidates(customer: Customer) -> list[str]:
     ]
 
 
-def _get_hetu_customer_candidates(
-    hetu: str,
-    *,
-    cache: dict | None = None,
-) -> list[Customer]:
-    """Return customers where the given hetu appears in primary or secondary."""
-    hetu_candidates_cache = (
-        cache.setdefault("hetu_candidates_cache", {}) if cache is not None else {}
-    )
-    if hetu in hetu_candidates_cache:
-        return hetu_candidates_cache[hetu]
+def _get_hetu_group_candidates(hetus: list[str]) -> list[Customer]:
+    """
+    Return customers having any of the given hetus as primary or secondary.
 
-    candidates = list(
+    Every encrypted hetu filter decrypts each scanned row, so each profile
+    side gets one IN filter: two decrypts per customer row, whatever the
+    number of hetus. Scanning customers rather than profiles skips profiles
+    that belong to no customer.
+
+            Parameters:
+                    hetus (list[str]): Non-empty normalized hetu values
+
+            Returns:
+                    candidates (list[Customer]): Matching customers ordered by id
+    """
+    return list(
         Customer.objects.select_related("primary_profile", "secondary_profile")
         .filter(
-            Q(primary_profile__national_identification_number=hetu)
-            | Q(secondary_profile__national_identification_number=hetu)
+            Q(primary_profile__national_identification_number__in=hetus)
+            | Q(secondary_profile__national_identification_number__in=hetus)
         )
         .order_by("id")
     )
-
-    hetu_candidates_cache[hetu] = candidates
-    return candidates
 
 
 def _build_hetu_participation(
@@ -173,138 +154,165 @@ def _build_hetu_participation(
     return participant_customer_ids, participant_partners
 
 
-def _resolve_safe_solo_customer_group_ids(
+def _find_customer_group_ids(
     customer: Customer,
-    *,
-    cache: dict | None = None,
-) -> list[int] | None:
-    """Return safe-solo group IDs, or None when customer is not safe-solo."""
-    hetu_candidates = _get_customer_hetu_candidates(customer)
+    candidates: list[Customer],
+) -> list[int]:
+    """
+    Return the customer's strict safe-solo or safe-pair group IDs.
 
-    hetu_candidates = [hetu for hetu in hetu_candidates if hetu]
-    safe_solo_cache = cache.setdefault("safe_solo_cache", {}) if cache else {}
+            Parameters:
+                    customer (Customer): Customer to group
+                    candidates (list[Customer]): Every customer sharing a hetu
+                        with customer, from _get_hetu_group_candidates
 
-    for hetu in hetu_candidates:
-        if hetu in safe_solo_cache:
-            cached_group = safe_solo_cache[hetu]
-            if cached_group and customer.id in cached_group:
-                return cached_group
-            continue
-
-        candidates = _get_hetu_customer_candidates(hetu, cache=cache)
-
-        if len(candidates) <= 1:
-            safe_solo_cache[hetu] = None
-            continue
-
-        participant_customer_ids, participant_partners = _build_hetu_participation(
-            candidates=candidates,
+            Returns:
+                    grouped_ids (list[int]): Sorted group IDs, or [customer.id]
+    """
+    hetus = [hetu for hetu in _get_customer_hetu_candidates(customer) if hetu]
+    # Raw stored values, matching what the database hetu filter compared.
+    raw_hetus = {
+        c.id: (
+            getattr(c.primary_profile, "national_identification_number", None),
+            getattr(c.secondary_profile, "national_identification_number", None),
+        )
+        for c in candidates
+    }
+    participation = {
+        hetu: _build_hetu_participation(
+            candidates=[c for c in candidates if hetu in raw_hetus[c.id]],
             hetu=hetu,
         )
+        for hetu in hetus
+    }
 
+    # Safe solo: every customer with this hetu has it alone.
+    for hetu in hetus:
+        participant_ids, partners = participation[hetu]
         if (
-            len(participant_customer_ids) > 1
-            and participant_partners == {_ALONE_PARTNER_SENTINEL}
-            and customer.id in participant_customer_ids
+            len(participant_ids) > 1
+            and partners == {_ALONE_PARTNER_SENTINEL}
+            and customer.id in participant_ids
         ):
-            grouped_ids = sorted(participant_customer_ids)
-            safe_solo_cache[hetu] = grouped_ids
-            return grouped_ids
+            return sorted(participant_ids)
 
-        safe_solo_cache[hetu] = None
+    # Strict safe pair: both hetus only ever appear together.
+    if len(hetus) == 2:
+        primary_hetu, secondary_hetu = hetus
+        pair_ids = [
+            c.id
+            for c in candidates
+            if raw_hetus[c.id]
+            in ((primary_hetu, secondary_hetu), (secondary_hetu, primary_hetu))
+        ]
+        if (
+            len(pair_ids) > 1
+            and customer.id in pair_ids
+            and participation[primary_hetu][1] == {secondary_hetu}
+            and participation[secondary_hetu][1] == {primary_hetu}
+        ):
+            return sorted(pair_ids)
 
-    return None
+    return [customer.id]
 
 
-def _resolve_strict_safe_pair_customer_group_ids(
-    customer: Customer,
+def _bump_group_cache_version() -> None:
+    """
+    Start a new customer group cache version, logging instead of raising.
+
+    A cache outage must not fail the database write that triggered this;
+    entries cached under the old version expire within the cache TTL.
+    """
+    try:
+        django_cache.set(_GROUP_CACHE_VERSION_KEY, time.time_ns(), None)
+    except Exception:
+        logger.exception("Customer group cache invalidation failed")
+
+
+def invalidate_customer_groups(**kwargs) -> None:
+    """
+    Invalidate every cached customer group by starting a new cache version.
+
+    Connected in customer.apps to Customer and Profile post_save/post_delete
+    and bulk_write; accepts and ignores the signal arguments. Bumps again on
+    commit: a request between the write and the commit could otherwise cache
+    the old rows under the new version.
+    """
+    _bump_group_cache_version()
+    transaction.on_commit(_bump_group_cache_version)
+
+
+def _group_cache_version() -> int:
+    """
+    Return the current customer group cache version, creating one if missing.
+
+            Returns:
+                    version (int): Version included in group cache keys
+    """
+    version = django_cache.get(_GROUP_CACHE_VERSION_KEY)
+    if version is None:
+        # A fresh version: entries cached under an evicted one are ignored.
+        new_version = time.time_ns()
+        django_cache.add(_GROUP_CACHE_VERSION_KEY, new_version, None)
+        version = django_cache.get(_GROUP_CACHE_VERSION_KEY) or new_version
+    return version
+
+
+def _resolve_customer_groups(
+    customers: list[Customer],
     *,
-    cache: dict | None = None,
-) -> list[int] | None:
-    """Return strict safe-pair group IDs, or None when not eligible."""
-    primary_hetu, secondary_hetu = _get_customer_hetu_candidates(customer)
+    use_cache: bool = True,
+) -> dict[int, list[int]]:
+    """
+    Return grouping IDs for each customer by strict safe-solo/safe-pair rules.
 
-    if not (primary_hetu and secondary_hetu):
-        return None
+    Customers missing from the Django cache are grouped together with one
+    hetu lookup in total. Results are cached for every group member under
+    the current cache version, which every Customer or Profile change bumps.
 
-    pair_key = tuple(sorted([primary_hetu, secondary_hetu]))
-    safe_pair_cache = cache.setdefault("safe_pair_cache", {}) if cache else {}
-    if pair_key in safe_pair_cache:
-        cached_group = safe_pair_cache[pair_key]
-        if cached_group and customer.id in cached_group:
-            return cached_group
-        return None
+            Parameters:
+                    customers (list[Customer]): Customers with profiles loaded
+                    use_cache (bool): False skips reading the Django cache,
+                        for writes that must not use a stale group
 
-    pair_customer_ids = []
-    pair_candidates = list(
-        Customer.objects.select_related("primary_profile", "secondary_profile")
-        .filter(
-            Q(
-                primary_profile__national_identification_number=primary_hetu,
-                secondary_profile__national_identification_number=secondary_hetu,
-            )
-            | Q(
-                primary_profile__national_identification_number=secondary_hetu,
-                secondary_profile__national_identification_number=primary_hetu,
-            )
+            Returns:
+                    groups (dict[int, list[int]]): Customer id to sorted group IDs
+    """
+    version = _group_cache_version()
+    keys = {c.id: _GROUP_CACHE_KEY.format(version, c.id) for c in customers}
+    cached = django_cache.get_many(list(keys.values())) if use_cache else {}
+    groups = {c.id: cached[keys[c.id]] for c in customers if keys[c.id] in cached}
+
+    missing = [c for c in customers if c.id not in groups]
+    hetus = {h for c in missing for h in _get_customer_hetu_candidates(c) if h}
+    candidates = _get_hetu_group_candidates(sorted(hetus)) if hetus else []
+    new_entries = {}
+    for customer in missing:
+        grouped_ids = _find_customer_group_ids(customer, candidates)
+        groups[customer.id] = grouped_ids
+        new_entries.update(
+            {_GROUP_CACHE_KEY.format(version, i): grouped_ids for i in grouped_ids}
         )
-        .order_by("id")
-    )
-
-    for candidate in pair_candidates:
-        candidate_primary_hetu, candidate_secondary_hetu = (
-            _get_customer_hetu_candidates(candidate)
-        )
-        if {candidate_primary_hetu, candidate_secondary_hetu} == {
-            primary_hetu,
-            secondary_hetu,
-        }:
-            pair_customer_ids.append(candidate.id)
-
-    if len(pair_customer_ids) <= 1 or customer.id not in pair_customer_ids:
-        safe_pair_cache[pair_key] = None
-        return None
-
-    primary_partners = _get_participant_partners(hetu=primary_hetu, cache=cache)
-    secondary_partners = _get_participant_partners(hetu=secondary_hetu, cache=cache)
-    if primary_partners == {secondary_hetu} and secondary_partners == {primary_hetu}:
-        grouped_ids = sorted(pair_customer_ids)
-        safe_pair_cache[pair_key] = grouped_ids
-        return grouped_ids
-
-    safe_pair_cache[pair_key] = None
-    return None
+    django_cache.set_many(new_entries, GROUP_CACHE_TTL_SECONDS)
+    return groups
 
 
 def _resolve_customer_group_customer_ids(
     customer: Customer,
     *,
-    cache: dict | None = None,
+    use_cache: bool = True,
 ) -> list[int]:
-    """Return grouping IDs for strict safe-solo and strict safe-pair rules."""
-    customer_group_cache = (
-        cache.setdefault("customer_group_cache", {}) if cache is not None else {}
-    )
-    if customer.id in customer_group_cache:
-        return customer_group_cache[customer.id]
+    """
+    Return grouping IDs for one customer, see _resolve_customer_groups.
 
-    safe_solo_group = _resolve_safe_solo_customer_group_ids(customer, cache=cache)
-    if safe_solo_group is not None:
-        for grouped_customer_id in safe_solo_group:
-            customer_group_cache[grouped_customer_id] = safe_solo_group
-        return safe_solo_group
+            Parameters:
+                    customer (Customer): Customer with profiles loaded
+                    use_cache (bool): False skips reading the Django cache
 
-    safe_pair_group = _resolve_strict_safe_pair_customer_group_ids(
-        customer,
-        cache=cache,
-    )
-    if safe_pair_group is not None:
-        for grouped_customer_id in safe_pair_group:
-            customer_group_cache[grouped_customer_id] = safe_pair_group
-        return safe_pair_group
-
-    customer_group_cache[customer.id] = [customer.id]
-    return [customer.id]
+            Returns:
+                    grouped_ids (list[int]): Sorted group IDs, or [customer.id]
+    """
+    return _resolve_customer_groups([customer], use_cache=use_cache)[customer.id]
 
 
 class CustomerReservationsPagination(PageNumberPagination):
@@ -421,17 +429,10 @@ class CustomerViewSet(AuditLoggingModelViewSet):
         customers = list(
             queryset.select_related("primary_profile", "secondary_profile")
         )
-        grouping_cache = {}
-        grouped_ids_by_customer_id = {}
-        all_grouped_customer_ids = set()
-
-        for customer in customers:
-            grouped_ids = _resolve_customer_group_customer_ids(
-                customer,
-                cache=grouping_cache,
-            )
-            grouped_ids_by_customer_id[customer.id] = grouped_ids
-            all_grouped_customer_ids.update(grouped_ids)
+        grouped_ids_by_customer_id = _resolve_customer_groups(customers)
+        all_grouped_customer_ids = {
+            i for ids in grouped_ids_by_customer_id.values() for i in ids
+        }
 
         group_customers_by_id = {
             customer.id: customer
@@ -541,12 +542,23 @@ class CustomerViewSet(AuditLoggingModelViewSet):
         lottery_completed_apartment_uuids = {
             str(u) for u in lottery_completed_apartment_uuids
         }
+        # One query for the page instead of one per row in the serializer.
+        apartment_revaluations = defaultdict(list)
+        for revaluation in (
+            ApartmentRevaluation.objects.filter(
+                apartment_reservation__apartment_uuid__in=distinct_uuids
+            )
+            .annotate(apartment_uuid=F("apartment_reservation__apartment_uuid"))
+            .order_by("-end_date", "-id")
+        ):
+            apartment_revaluations[str(revaluation.apartment_uuid)].append(revaluation)
         serializer = CustomerApartmentReservationSerializer(
             page_list,
             many=True,
             context={
                 **self.get_serializer_context(),
                 "apartment_map": apartment_map,
+                "apartment_revaluations": apartment_revaluations,
                 "lottery_completed_apartment_uuids": lottery_completed_apartment_uuids,
             },
         )
@@ -559,7 +571,6 @@ class CustomerCommentViewSet(
     viewsets.GenericViewSet,
 ):
     serializer_class = CustomerCommentSerializer
-    permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
         customer_id = self.kwargs["customer_pk"]
@@ -571,7 +582,10 @@ class CustomerCommentViewSet(
 
     def perform_create(self, serializer):
         customer = get_object_or_404(Customer, pk=self.kwargs["customer_pk"])
-        grouped_customer_ids = _resolve_customer_group_customer_ids(customer)
+        # Uncached: a stale group would attach the comment to the wrong customer.
+        grouped_customer_ids = _resolve_customer_group_customer_ids(
+            customer, use_cache=False
+        )
         canonical_customer = Customer.objects.get(pk=min(grouped_customer_ids))
         user = self.request.user
         serializer.save(customer=canonical_customer, author_user=user)

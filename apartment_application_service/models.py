@@ -2,7 +2,51 @@ from typing import Optional
 
 from django.db import models
 from django.db.models import BooleanField, IntegerField
+from django.dispatch import Signal
 from django.utils.translation import gettext_lazy as _
+
+# Sent with sender=<model class> after a bulk write that skips save signals.
+bulk_write = Signal()
+
+
+class BulkWriteSignalQuerySet(models.QuerySet):
+    """
+    QuerySet sending bulk_write after update() and bulk_create() write rows.
+
+    bulk_update() is covered because Django runs it through update().
+    delete() already sends post_delete per row. Raw SQL is not covered.
+    """
+
+    def update(self, **kwargs):
+        """
+        Update matching rows, then send bulk_write.
+
+                Parameters:
+                        **kwargs: Field values, as for QuerySet.update()
+
+                Returns:
+                        rows (int): Number of rows matched
+        """
+        rows = super().update(**kwargs)
+        if rows:
+            bulk_write.send(sender=self.model)
+        return rows
+
+    def bulk_create(self, objs, *args, **kwargs):
+        """
+        Insert objs, then send bulk_write.
+
+                Parameters:
+                        objs (Iterable[Model]): Unsaved instances
+                        *args, **kwargs: As for QuerySet.bulk_create()
+
+                Returns:
+                        created (list[Model]): The created instances
+        """
+        created = super().bulk_create(objs, *args, **kwargs)
+        if created:
+            bulk_write.send(sender=self.model)
+        return created
 
 
 class TimestampedModel(models.Model):

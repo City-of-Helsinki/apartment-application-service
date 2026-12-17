@@ -9,7 +9,10 @@ from django.utils.translation import gettext_lazy as _
 from helusers.models import AbstractUser
 from pgcrypto.fields import CharPGPPublicKeyField, DatePGPPublicKeyField
 
-from apartment_application_service.models import TimestampedModel
+from apartment_application_service.models import (
+    BulkWriteSignalQuerySet,
+    TimestampedModel,
+)
 from users.enums import Roles
 
 _logger = logging.getLogger(__name__)
@@ -103,6 +106,8 @@ class Profile(TimestampedModel):
         max_length=2,
         choices=CONTACT_LANGUAGE_CHOICES,
     )
+
+    objects = BulkWriteSignalQuerySet.as_manager()
 
     @property
     def ssn_suffix(self):

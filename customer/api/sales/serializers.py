@@ -11,6 +11,7 @@ from application_form.api.serializers import (
     ApartmentReservationStateChangeEventSerializer,
 )
 from application_form.models import ApartmentReservation, LotteryEvent
+from cost_index.utils import preloaded_reservation_right_of_occupancy_payment
 from customer.models import Customer, CustomerComment
 from customer.profile_resolver import (
     resolve_customer_profiles_for_customer,
@@ -103,7 +104,13 @@ class CustomerApartmentReservationSerializer(ApartmentReservationSerializerBase)
         return self.context["apartment"].debt_free_sales_price
 
     def get_apartment_right_of_occupancy_payment(self, obj) -> int:
-
+        revaluations = self.context.get("apartment_revaluations")
+        if revaluations is not None:
+            return preloaded_reservation_right_of_occupancy_payment(
+                obj,
+                revaluations.get(str(obj.apartment_uuid), []),
+                self.context["apartment"].right_of_occupancy_payment,
+            )
         return self.context["apartment"].reservation_right_of_occupancy_payment(
             self.context["reservation_id"]
         )

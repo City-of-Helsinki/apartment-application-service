@@ -3,10 +3,14 @@ Test cases for customer api of sales.
 """
 
 import uuid
+from datetime import date, timedelta
+from decimal import Decimal
 from unittest.mock import patch
 
 import pytest
 from django.contrib.auth.models import Group
+from django.db import connection
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from rest_framework import status
 
@@ -21,10 +25,16 @@ from application_form.tests.factories import (
     ApplicantFactory,
     ApplicationFactory,
 )
-from customer.api.sales.views import CustomerViewSet
+from cost_index.tests.factories import ApartmentRevaluationFactory
+from cost_index.utils import reservation_right_of_occupancy_payment
+from customer.api.sales.views import (
+    _resolve_customer_group_customer_ids,
+    CustomerViewSet,
+)
 from customer.models import Customer, CustomerComment
 from customer.tests.factories import CustomerFactory
 from customer.tests.utils import assert_customer_list_match_data
+from invoicing.enums import InstallmentType
 from invoicing.tests.factories import ApartmentInstallmentFactory
 from users.enums import Roles
 from users.models import Profile
@@ -1395,3 +1405,777 @@ def test_customer_comments_aggregates_strict_safe_pair_group(
     assert response.status_code == status.HTTP_200_OK
     returned_ids = {item["id"] for item in response.data}
     assert returned_ids == {comment_1.id, comment_2.id}
+
+
+def _count_customer_queries(captured: CaptureQueriesContext) -> int:
+    """
+    Return the number of captured queries that touch the customer table.
+
+            Parameters:
+                    captured (CaptureQueriesContext): Captured queries
+
+            Returns:
+                    count (int): Queries whose SQL contains "customer_customer"
+    """
+    return sum(
+        1 for query in captured.captured_queries if "customer_customer" in query["sql"]
+    )
+
+
+def _count_hetu_filter_queries(captured: CaptureQueriesContext) -> int:
+    """
+    Return the number of captured customer queries filtering on hetu.
+
+            Parameters:
+                    captured (CaptureQueriesContext): Captured queries
+
+            Returns:
+                    count (int): Customer queries with national_identification_number
+                    in the WHERE clause
+    """
+    count = 0
+    for query in captured.captured_queries:
+        sql = query["sql"]
+        if "customer_customer" not in sql or " WHERE " not in sql:
+            continue
+        where_clause = sql.split(" WHERE ", 1)[1]
+        if "national_identification_number" in where_clause:
+            count += 1
+    return count
+
+
+def _resolve_with_query_count(customer: Customer) -> tuple[list[int], int]:
+    """
+    Resolve a customer's group and count the customer table queries it runs.
+
+            Parameters:
+                    customer (Customer): Customer to resolve
+
+            Returns:
+                    result (tuple): Grouped customer ids and customer query count
+    """
+    with CaptureQueriesContext(connection) as captured:
+        grouped_ids = _resolve_customer_group_customer_ids(customer)
+    return grouped_ids, _count_customer_queries(captured)
+
+
+@pytest.mark.django_db
+def test_resolve_group_couple_without_duplicates_runs_one_query():
+    """
+    Couple customer without duplicates resolves to itself with one hetu query.
+
+    - Customer has distinct hetus on primary and secondary profiles.
+    - No other customer shares either hetu.
+    - Result is [customer.id] and exactly one customer_customer query runs.
+    """
+    customer = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number="150190A111K"),
+        secondary_profile=ProfileFactory(national_identification_number="200292A222L"),
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number="010101A333M"),
+        secondary_profile=None,
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer)
+
+    assert grouped_ids == [customer.id]
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+@pytest.mark.parametrize("swapped", (False, True))
+def test_resolve_group_strict_safe_pair_runs_one_query(swapped):
+    """
+    Strict safe pair is grouped with one hetu query.
+
+    - Two customers share the same two hetus (primary/secondary swapped or not).
+    - Neither hetu appears with any other partner.
+    - Result is both ids sorted and exactly one customer_customer query runs.
+    """
+    hetu_a = "150190A111K"
+    hetu_b = "200292A222L"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    customer_2 = CustomerFactory(
+        primary_profile=ProfileFactory(
+            national_identification_number=hetu_b if swapped else hetu_a
+        ),
+        secondary_profile=ProfileFactory(
+            national_identification_number=hetu_a if swapped else hetu_b
+        ),
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer_1)
+
+    assert grouped_ids == sorted([customer_1.id, customer_2.id])
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_safe_solo_runs_one_query():
+    """
+    Safe-solo duplicates are grouped with one hetu query.
+
+    - Two solo customers share one hetu.
+    - The hetu never appears with a partner.
+    - Result is both ids sorted and exactly one customer_customer query runs.
+    """
+    shared_hetu = "311299A1234"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    customer_2 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer_2)
+
+    assert grouped_ids == sorted([customer_1.id, customer_2.id])
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_solo_hetu_also_paired_elsewhere_is_not_grouped():
+    """
+    Hetu that is solo in one customer and paired in another is not grouped.
+
+    - Customer 1 is solo with hetu A.
+    - Customer 2 has hetu A together with partner hetu B.
+    - Result is [customer_1.id] and exactly one customer_customer query runs.
+    """
+    hetu_a = "311299A1234"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=None,
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number="200292A222L"),
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer_1)
+
+    assert grouped_ids == [customer_1.id]
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_pair_with_third_partner_is_not_grouped():
+    """
+    Same hetu pair in two customers is not grouped when a hetu has another partner.
+
+    - Customers 1 and 2 both have hetus A+B.
+    - Customer 3 has hetu A together with a third person's hetu C.
+    - Result is [customer_1.id] and exactly one customer_customer query runs.
+    """
+    hetu_a = "150190A111K"
+    hetu_b = "200292A222L"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number="010101A333M"),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_a),
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer_1)
+
+    assert grouped_ids == [customer_1.id]
+    assert query_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_customer_without_hetu_runs_no_query():
+    """
+    Customer without any hetu resolves to itself without querying customers.
+
+    - Primary profile has an empty hetu and there is no secondary profile.
+    - Result is [customer.id] and no customer_customer query runs.
+    """
+    customer = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=""),
+        secondary_profile=None,
+    )
+
+    grouped_ids, query_count = _resolve_with_query_count(customer)
+
+    assert grouped_ids == [customer.id]
+    assert query_count == 0
+
+
+@pytest.mark.django_db
+def test_resolve_group_is_cached_for_all_group_members():
+    """
+    Resolved group is cached in the Django cache for every group member.
+
+    - First call for customer 1 resolves a safe-solo group.
+    - Second call for customer 1 runs no customer_customer query, same ids.
+    - Call for customer 2 (other group member) runs no customer_customer query.
+    """
+    shared_hetu = "311299A1234"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    customer_2 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    expected_ids = sorted([customer_1.id, customer_2.id])
+
+    first_ids, _ = _resolve_with_query_count(customer_1)
+    second_ids, second_query_count = _resolve_with_query_count(customer_1)
+    other_ids, other_query_count = _resolve_with_query_count(customer_2)
+
+    assert first_ids == expected_ids
+    assert second_ids == expected_ids
+    assert second_query_count == 0
+    assert other_ids == expected_ids
+    assert other_query_count == 0
+
+
+@pytest.mark.django_db
+def test_customer_apartment_reservations_next_page_skips_hetu_queries(
+    sales_ui_salesperson_api_client,
+):
+    """
+    Next reservations page reuses the cached customer group.
+
+    - Customer pair has reservations spread over two pages (page_size=1).
+    - Page 1 request resolves the group.
+    - Page 2 request runs no customer_customer query filtering on hetu.
+    """
+    hetu_a = "150190A111K"
+    hetu_b = "200292A222L"
+    customer_1 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    customer_2 = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_a),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_b),
+    )
+    apartment = ApartmentDocumentFactory()
+    for position, customer in enumerate((customer_1, customer_2), start=1):
+        ApartmentReservationFactory(
+            customer=customer,
+            apartment_uuid=apartment.uuid,
+            application_apartment__apartment_uuid=apartment.uuid,
+            list_position=position,
+        )
+    url = reverse(
+        "customer:sales-customer-apartment-reservations", args=(customer_1.pk,)
+    )
+
+    with patch("apartment.elastic.queries.get_apartment", return_value=apartment):
+        first_response = sales_ui_salesperson_api_client.get(
+            url + "?page=1&page_size=1", format="json"
+        )
+        with CaptureQueriesContext(connection) as captured:
+            second_response = sales_ui_salesperson_api_client.get(
+                url + "?page=2&page_size=1", format="json"
+            )
+
+    assert first_response.status_code == status.HTTP_200_OK
+    assert first_response.data["count"] == 2
+    assert second_response.status_code == status.HTTP_200_OK
+    assert len(second_response.data["results"]) == 1
+    assert _count_hetu_filter_queries(captured) == 0
+
+
+@pytest.mark.django_db
+def test_resolve_group_pair_with_whitespace_variant_hetu_is_not_grouped():
+    """
+    Pair whose stored hetu differs only by whitespace is not grouped.
+
+    - Customer A has hetus X+Y.
+    - Customer B has X+" Y" (raw stored value with a leading space).
+    - Old exact database pair filter did not match B, so result is [A.id].
+    """
+    hetu_x = "150190A111K"
+    hetu_y = "200292A222L"
+    customer_a = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_x),
+        secondary_profile=ProfileFactory(national_identification_number=hetu_y),
+    )
+    CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=hetu_x),
+        secondary_profile=ProfileFactory(national_identification_number=f" {hetu_y}"),
+    )
+
+    assert _resolve_customer_group_customer_ids(customer_a) == [customer_a.id]
+
+
+@pytest.mark.django_db
+def test_customer_comment_create_ignores_stale_cached_group(
+    sales_ui_salesperson_api_client,
+):
+    """
+    Comment write resolves the group freshly instead of using a stale cache.
+
+    - Safe-solo group A,B (A.id < B.id) is resolved for B and cached.
+    - Group is broken by giving A a partner with another hetu.
+    - POST comment for B is saved on B, not on canonical A from the stale cache.
+    """
+    shared_hetu = "311299A1234"
+    customer_a = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    customer_b = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number=shared_hetu),
+        secondary_profile=None,
+    )
+    assert customer_a.id < customer_b.id
+    assert _resolve_customer_group_customer_ids(customer_b) == [
+        customer_a.id,
+        customer_b.id,
+    ]
+
+    customer_a.secondary_profile = ProfileFactory(
+        national_identification_number="200292A222L"
+    )
+    customer_a.save()
+
+    response = sales_ui_salesperson_api_client.post(
+        reverse("customer:customer-comments", kwargs={"customer_pk": customer_b.pk}),
+        data={"content": "after split"},
+        format="json",
+    )
+
+    assert response.status_code == status.HTTP_201_CREATED
+    comment = CustomerComment.objects.get(content="after split")
+    assert comment.customer_id == customer_b.id
+
+
+def _count_decrypt_filter_queries(captured: CaptureQueriesContext) -> int:
+    """
+    Return the number of captured queries filtering on a decrypted value.
+
+            Parameters:
+                    captured (CaptureQueriesContext): Captured queries
+
+            Returns:
+                    count (int): Queries with "pgp_pub_decrypt" in the WHERE clause
+    """
+    count = 0
+    for query in captured.captured_queries:
+        sql = query["sql"]
+        if " WHERE " not in sql:
+            continue
+        if "pgp_pub_decrypt" in sql.split(" WHERE ", 1)[1]:
+            count += 1
+    return count
+
+
+def _resolve_with_decrypt_count(customer: Customer) -> tuple[list[int], int]:
+    """
+    Resolve a customer's group and count the decrypt-filter queries it runs.
+
+            Parameters:
+                    customer (Customer): Customer to resolve
+
+            Returns:
+                    result (tuple): Grouped customer ids and decrypt-filter count
+    """
+    with CaptureQueriesContext(connection) as captured:
+        grouped_ids = _resolve_customer_group_customer_ids(customer)
+    return grouped_ids, _count_decrypt_filter_queries(captured)
+
+
+def _create_solo_customer(hetu: str, last_name: str = "Benchmarkila") -> Customer:
+    """
+    Create a solo customer with the given hetu and last name.
+
+            Parameters:
+                    hetu (str): Primary profile hetu
+                    last_name (str): Primary profile last name
+
+            Returns:
+                    customer (Customer): Created customer without secondary profile
+    """
+    return CustomerFactory(
+        primary_profile=ProfileFactory(
+            last_name=last_name, national_identification_number=hetu
+        ),
+        secondary_profile=None,
+    )
+
+
+_DISTINCT_HETUS = [
+    "010101A111A",
+    "020202A222B",
+    "030303A333C",
+    "040404A444D",
+    "050505A555E",
+]
+
+
+@pytest.mark.django_db
+def test_get_customer_api_list_groups_distinct_customers_with_one_decrypt_query(
+    sales_ui_salesperson_api_client,
+):
+    """
+    List groups all matching customers with a single hetu decrypt query.
+
+    - Five solo customers match the last_name filter, each with a distinct hetu.
+    - Exactly one query filters on a decrypted value.
+    - All five customers are returned as separate rows.
+    """
+    for hetu in _DISTINCT_HETUS:
+        _create_solo_customer(hetu)
+
+    with CaptureQueriesContext(connection) as captured:
+        response = sales_ui_salesperson_api_client.get(
+            reverse("customer:sales-customer-list"),
+            data={"last_name": "Benchmarkila"},
+            format="json",
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert len(response.data) == 5
+    assert _count_decrypt_filter_queries(captured) == 1
+
+
+@pytest.mark.django_db
+def test_get_customer_api_list_groups_duplicates_with_one_decrypt_query(
+    sales_ui_salesperson_api_client,
+):
+    """
+    List deduplicates a safe-solo pair using a single hetu decrypt query.
+
+    - Two solo customers share a hetu; three others have distinct hetus.
+    - All five match the last_name filter.
+    - Exactly one decrypt-filter query runs and four rows are returned.
+    """
+    shared_hetu = "311299A1234"
+    customer_1 = _create_solo_customer(shared_hetu)
+    customer_2 = _create_solo_customer(shared_hetu)
+    for hetu in _DISTINCT_HETUS[:3]:
+        _create_solo_customer(hetu)
+
+    with CaptureQueriesContext(connection) as captured:
+        response = sales_ui_salesperson_api_client.get(
+            reverse("customer:sales-customer-list"),
+            data={"last_name": "Benchmarkila"},
+            format="json",
+        )
+
+    assert response.status_code == status.HTTP_200_OK
+    assert len(response.data) == 4
+    returned_ids = {item["id"] for item in response.data}
+    assert min(customer_1.id, customer_2.id) in returned_ids
+    assert max(customer_1.id, customer_2.id) not in returned_ids
+    assert _count_decrypt_filter_queries(captured) == 1
+
+
+@pytest.mark.django_db
+def test_get_customer_api_list_repeat_request_uses_cached_groups(
+    sales_ui_salesperson_api_client,
+):
+    """
+    Repeated identical list request reuses cached customer groups.
+
+    - Five solo customers with distinct hetus match the last_name filter.
+    - First request resolves and caches the groups.
+    - Second identical request runs no decrypt-filter query.
+    """
+    for hetu in _DISTINCT_HETUS:
+        _create_solo_customer(hetu)
+    url = reverse("customer:sales-customer-list")
+    params = {"last_name": "Benchmarkila"}
+
+    first_response = sales_ui_salesperson_api_client.get(
+        url, data=params, format="json"
+    )
+    with CaptureQueriesContext(connection) as captured:
+        second_response = sales_ui_salesperson_api_client.get(
+            url, data=params, format="json"
+        )
+
+    assert first_response.status_code == status.HTTP_200_OK
+    assert second_response.status_code == status.HTTP_200_OK
+    assert second_response.data == first_response.data
+    assert _count_decrypt_filter_queries(captured) == 0
+
+
+@pytest.mark.django_db
+def test_resolve_group_couple_runs_one_decrypt_query():
+    """
+    Couple customer group is resolved with one hetu decrypt query.
+
+    - Customer has distinct hetus on primary and secondary profiles.
+    - Cache is cold.
+    - Exactly one decrypt-filter query runs and result is [customer.id].
+    """
+    customer = CustomerFactory(
+        primary_profile=ProfileFactory(national_identification_number="150190A111K"),
+        secondary_profile=ProfileFactory(national_identification_number="200292A222L"),
+    )
+
+    grouped_ids, decrypt_count = _resolve_with_decrypt_count(customer)
+
+    assert grouped_ids == [customer.id]
+    assert decrypt_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_cache_invalidated_by_profile_save():
+    """
+    Saving any profile invalidates cached customer groups.
+
+    - Group for customer A is resolved and cached.
+    - An unrelated profile is created (saved).
+    - Next resolve for A runs one decrypt-filter query again.
+    """
+    customer_a = _create_solo_customer("311299A1234")
+    _resolve_with_decrypt_count(customer_a)
+
+    ProfileFactory()
+
+    grouped_ids, decrypt_count = _resolve_with_decrypt_count(customer_a)
+
+    assert grouped_ids == [customer_a.id]
+    assert decrypt_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_cache_invalidated_by_customer_save():
+    """
+    Saving any customer invalidates cached customer groups.
+
+    - Unrelated customer exists before the group for customer A is cached.
+    - Unrelated customer is saved.
+    - Next resolve for A runs one decrypt-filter query again.
+    """
+    customer_a = _create_solo_customer("311299A1234")
+    other_customer = _create_solo_customer("010101A111A", last_name="Muu")
+    _resolve_with_decrypt_count(customer_a)
+
+    other_customer.additional_information = "changed"
+    other_customer.save()
+
+    grouped_ids, decrypt_count = _resolve_with_decrypt_count(customer_a)
+
+    assert grouped_ids == [customer_a.id]
+    assert decrypt_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_cache_invalidated_by_customer_delete():
+    """
+    Deleting any customer invalidates cached customer groups.
+
+    - Unrelated customer exists before the group for customer A is cached.
+    - Unrelated customer is deleted.
+    - Next resolve for A runs one decrypt-filter query again.
+    """
+    customer_a = _create_solo_customer("311299A1234")
+    other_customer = _create_solo_customer("010101A111A", last_name="Muu")
+    _resolve_with_decrypt_count(customer_a)
+
+    other_customer.delete()
+
+    grouped_ids, decrypt_count = _resolve_with_decrypt_count(customer_a)
+
+    assert grouped_ids == [customer_a.id]
+    assert decrypt_count == 1
+
+
+@pytest.mark.django_db
+def test_resolve_group_cache_kept_without_saves():
+    """
+    Cached customer group is reused when nothing is saved in between.
+
+    - Group for customer A is resolved and cached.
+    - No customer or profile is saved or deleted.
+    - Next resolve for A runs no decrypt-filter query.
+    """
+    customer_a = _create_solo_customer("311299A1234")
+    _resolve_with_decrypt_count(customer_a)
+
+    grouped_ids, decrypt_count = _resolve_with_decrypt_count(customer_a)
+
+    assert grouped_ids == [customer_a.id]
+    assert decrypt_count == 0
+
+
+@pytest.mark.django_db
+def test_resolve_group_split_is_visible_immediately_after_save():
+    """
+    Breaking a cached safe-solo group is visible without waiting for the TTL.
+
+    - Safe-solo group A,B is resolved and cached.
+    - B gets a secondary profile with another hetu and is saved.
+    - Next resolve for A returns only [A.id].
+    """
+    shared_hetu = "311299A1234"
+    customer_a = _create_solo_customer(shared_hetu)
+    customer_b = _create_solo_customer(shared_hetu)
+    assert _resolve_customer_group_customer_ids(customer_a) == sorted(
+        [customer_a.id, customer_b.id]
+    )
+
+    customer_b.secondary_profile = ProfileFactory(
+        national_identification_number="200292A222L"
+    )
+    customer_b.save()
+
+    assert _resolve_customer_group_customer_ids(customer_a) == [customer_a.id]
+
+
+@pytest.mark.django_db
+def test_invalidate_customer_groups_can_be_called_directly():
+    """
+    invalidate_customer_groups is a callable module-level function.
+
+    - Group for customer A is resolved and cached.
+    - invalidate_customer_groups() is called directly.
+    - Next resolve for A runs one decrypt-filter query again.
+    """
+    from customer.api.sales.views import invalidate_customer_groups
+
+    customer_a = _create_solo_customer("311299A1234")
+    _resolve_with_decrypt_count(customer_a)
+
+    invalidate_customer_groups()
+
+    _, decrypt_count = _resolve_with_decrypt_count(customer_a)
+
+    assert decrypt_count == 1
+
+
+def _create_reservation_revaluation(
+    reservation, end_date: date, start_payment: str, end_payment: str
+):
+    """
+    Create a revaluation with explicit values for a reservation.
+
+            Parameters:
+                    reservation (ApartmentReservation): Owning reservation
+                    end_date (date): Revaluation end date
+                    start_payment (str): start_right_of_occupancy_payment
+                    end_payment (str): end_right_of_occupancy_payment
+
+            Returns:
+                    revaluation (ApartmentRevaluation): Created revaluation
+    """
+    return ApartmentRevaluationFactory(
+        apartment_reservation=reservation,
+        start_date=end_date - timedelta(days=365),
+        end_date=end_date,
+        start_cost_index_value=Decimal("100.00"),
+        end_cost_index_value=Decimal("110.00"),
+        start_right_of_occupancy_payment=Decimal(start_payment),
+        end_right_of_occupancy_payment=Decimal(end_payment),
+        alteration_work=Decimal("10.00"),
+    )
+
+
+def _get_reservations_page(client, customer: Customer, page_size: int):
+    """
+    Fetch one reservations page and capture the queries it runs.
+
+            Parameters:
+                    client (APIClient): Authenticated sales UI client
+                    customer (Customer): Customer whose reservations are listed
+                    page_size (int): Requested page size
+
+            Returns:
+                    result (tuple): Response and captured queries context
+    """
+    with CaptureQueriesContext(connection) as captured:
+        response = client.get(
+            reverse(
+                "customer:sales-customer-apartment-reservations",
+                args=(customer.pk,),
+            )
+            + f"?page_size={page_size}",
+            format="json",
+        )
+    return response, captured
+
+
+@pytest.mark.django_db
+def test_customer_apartment_reservations_query_count_independent_of_page_size(
+    sales_ui_salesperson_api_client,
+):
+    """
+    Reservation page query count does not grow with the number of rows.
+
+    - Customer has 12 reservations on one apartment, each with a PAYMENT_1
+    - Some reservations have their own revaluation; other reservations on the
+      apartment have revaluations before and after the PAYMENT_1 due dates
+    - Group cache and other per-request caches are warmed first
+    - page_size=2 and page_size=10 run the same number of queries
+    - apartment_right_of_occupancy_payment matches the query-based function
+    """
+    apartment = ApartmentDocumentFactory(right_of_occupancy_payment=123_400)
+    customer = CustomerFactory()
+    reservations = []
+    for position in range(1, 13):
+        reservation = ApartmentReservationFactory(
+            apartment_uuid=apartment.uuid,
+            customer=customer,
+            list_position=position,
+            queue_position=position,
+            state=ApartmentReservationState.SUBMITTED,
+        )
+        ApartmentInstallmentFactory(
+            apartment_reservation=reservation,
+            type=InstallmentType.PAYMENT_1,
+            due_date=date(2021, 1, 1) + timedelta(days=60 * position),
+        )
+        if position % 3 == 0:
+            _create_reservation_revaluation(
+                reservation, date(2020, 6, 1), f"{position}000.00", "9999.00"
+            )
+        reservations.append(reservation)
+    for list_position, end_date, end_payment in [
+        (13, date(2021, 3, 1), "2000.00"),
+        (14, date(2022, 1, 1), "2500.00"),
+        (15, date(2030, 1, 1), "3000.00"),
+    ]:
+        _create_reservation_revaluation(
+            ApartmentReservationFactory(
+                apartment_uuid=apartment.uuid, list_position=list_position
+            ),
+            end_date,
+            "1500.00",
+            end_payment,
+        )
+    _resolve_customer_group_customer_ids(customer)
+
+    with patch("apartment.elastic.queries.get_apartment", return_value=apartment):
+        warmup_response, _ = _get_reservations_page(
+            sales_ui_salesperson_api_client, customer, 1
+        )
+        small_response, small_captured = _get_reservations_page(
+            sales_ui_salesperson_api_client, customer, 2
+        )
+        large_response, large_captured = _get_reservations_page(
+            sales_ui_salesperson_api_client, customer, 10
+        )
+
+    assert warmup_response.status_code == status.HTTP_200_OK
+    assert small_response.status_code == status.HTTP_200_OK
+    assert large_response.status_code == status.HTTP_200_OK
+    assert len(small_response.data["results"]) == 2
+    assert len(large_response.data["results"]) == 10
+    assert len(large_captured.captured_queries) == len(small_captured.captured_queries)
+    for row in large_response.data["results"]:
+        assert row["apartment_right_of_occupancy_payment"] == (
+            reservation_right_of_occupancy_payment(
+                row["id"], apartment.uuid, apartment.right_of_occupancy_payment
+            )
+        )

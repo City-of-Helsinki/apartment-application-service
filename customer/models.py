@@ -8,7 +8,11 @@ from django.db import models
 from django.db.models import Q, UniqueConstraint
 from django.utils.translation import gettext_lazy as _
 
-from apartment_application_service.models import CommonApplicationData, TimestampedModel
+from apartment_application_service.models import (
+    BulkWriteSignalQuerySet,
+    CommonApplicationData,
+    TimestampedModel,
+)
 from users.models import Profile
 
 User = get_user_model()
@@ -38,6 +42,8 @@ class Customer(TimestampedModel, CommonApplicationData):
     last_contact_date = models.DateField(_("last contact date"), blank=True, null=True)
     has_children = models.BooleanField(_("has children"), blank=True, null=True)
     is_age_over_55 = models.BooleanField(_("is age over 55"), blank=True, null=True)
+
+    objects = BulkWriteSignalQuerySet.as_manager()
 
     class Meta:
         constraints = [

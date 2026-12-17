@@ -254,6 +254,8 @@ def get_apartments_for_uuids(
         return {}
 
     workers = min(len(unique), max_workers)
+    # Create the shared client before the threads do, so they share one token.
+    _get_client()
 
     def _fetch(uuid_str: str) -> Tuple[str, ApartmentDocument]:
         doc = get_apartment(uuid_str, include_project_fields=include_project_fields)

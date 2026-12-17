@@ -128,10 +128,13 @@ class ApartmentInstallment(InstallmentBase):
         if not self.due_date or localdate() <= self.due_date:
             return False
 
+        # .all() and a Python filter use prefetched payments; .filter() would
+        # query once per installment.
         return (
             sum(
                 payment.amount
-                for payment in self.payments.filter(payment_date__lte=self.due_date)
+                for payment in self.payments.all()
+                if payment.payment_date <= self.due_date
             )
             < self.value
         )
