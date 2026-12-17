@@ -10,6 +10,12 @@ def pytest_addoption(parser):
         default=False,
         help="Run integration tests (skipped by default)",
     )
+    parser.addoption(
+        "--benchmark",
+        action="store_true",
+        default=False,
+        help="Run benchmark tests (skipped by default)",
+    )
 
 
 def pytest_configure(config):
@@ -17,15 +23,24 @@ def pytest_configure(config):
         "markers",
         "integration: mark test as integration test (use --integration-tests)",
     )
+    config.addinivalue_line(
+        "markers",
+        "benchmark: mark test as benchmark (use --benchmark)",
+    )
 
 
 def pytest_collection_modifyitems(config, items):
-    if config.getoption("--integration-tests", default=False):
-        return
-    skip_integration = pytest.mark.skip(reason="needs --integration-tests to run")
-    for item in items:
-        if "integration" in item.keywords:
-            item.add_marker(skip_integration)
+    """Skip integration and benchmark tests unless their option is given."""
+    for marker, option in (
+        ("integration", "--integration-tests"),
+        ("benchmark", "--benchmark"),
+    ):
+        if config.getoption(option, default=False):
+            continue
+        skip = pytest.mark.skip(reason=f"needs {option} to run")
+        for item in items:
+            if marker in item.keywords:
+                item.add_marker(skip)
 
 
 integration_test = pytest.mark.integration
