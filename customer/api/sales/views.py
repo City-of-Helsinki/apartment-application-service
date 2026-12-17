@@ -1,3 +1,4 @@
+import logging
 import time
 from collections import defaultdict
 from datetime import datetime
@@ -28,6 +29,8 @@ from customer.api.sales.serializers import (
 )
 from customer.models import Customer, CustomerComment
 from invoicing.models import ApartmentInstallment
+
+logger = logging.getLogger(__name__)
 
 _ALONE_PARTNER_SENTINEL = "<ALONE>"
 _GROUP_CACHE_KEY = "customer_group_ids:v2:{}:{}"  # version, customer id
@@ -213,19 +216,30 @@ def _find_customer_group_ids(
     return [customer.id]
 
 
+def _bump_group_cache_version() -> None:
+    """
+    Start a new customer group cache version, logging instead of raising.
+
+    A cache outage must not fail the database write that triggered this;
+    entries cached under the old version expire within the cache TTL.
+    """
+    try:
+        django_cache.set(_GROUP_CACHE_VERSION_KEY, time.time_ns(), None)
+    except Exception:
+        logger.exception("Customer group cache invalidation failed")
+
+
 def invalidate_customer_groups(**kwargs) -> None:
     """
     Invalidate every cached customer group by starting a new cache version.
 
-    Connected to Customer and Profile post_save/post_delete in
-    customer.apps; accepts and ignores the signal arguments. Bumps again on
-    commit: a request between the save and the commit could otherwise cache
+    Connected in customer.apps to Customer and Profile post_save/post_delete
+    and bulk_write; accepts and ignores the signal arguments. Bumps again on
+    commit: a request between the write and the commit could otherwise cache
     the old rows under the new version.
     """
-    django_cache.set(_GROUP_CACHE_VERSION_KEY, time.time_ns(), None)
-    transaction.on_commit(
-        lambda: django_cache.set(_GROUP_CACHE_VERSION_KEY, time.time_ns(), None)
-    )
+    _bump_group_cache_version()
+    transaction.on_commit(_bump_group_cache_version)
 
 
 def _group_cache_version() -> int:

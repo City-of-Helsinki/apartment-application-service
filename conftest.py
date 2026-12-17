@@ -46,6 +46,19 @@ def pytest_collection_modifyitems(config, items):
 integration_test = pytest.mark.integration
 
 
+@pytest.fixture(autouse=True, scope="session")
+def disable_sentry():
+    """
+    Replace the Sentry client with one without a DSN so tests send no events.
+
+    The dev container sets SENTRY_DSN, so settings.py initializes a live client.
+    An empty string is required: dsn=None falls back to the SENTRY_DSN env var.
+    """
+    import sentry_sdk
+
+    sentry_sdk.init(dsn="")
+
+
 @pytest.fixture(autouse=True)
 def clear_store_between_tests():
     clear_apartment_store()
