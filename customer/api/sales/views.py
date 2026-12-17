@@ -6,7 +6,7 @@ from django.core.cache import cache as django_cache
 from django.db import transaction
 from django.db.models import Case, F, IntegerField, Prefetch, Q, Value, When
 from django.shortcuts import get_object_or_404
-from rest_framework import mixins, permissions, viewsets
+from rest_framework import mixins, viewsets
 from rest_framework.decorators import action
 from rest_framework.pagination import PageNumberPagination
 from rest_framework.response import Response
@@ -557,7 +557,6 @@ class CustomerCommentViewSet(
     viewsets.GenericViewSet,
 ):
     serializer_class = CustomerCommentSerializer
-    permission_classes = [permissions.IsAuthenticated]
 
     def get_queryset(self):
         customer_id = self.kwargs["customer_pk"]
